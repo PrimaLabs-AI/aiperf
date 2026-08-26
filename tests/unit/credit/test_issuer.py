@@ -49,8 +49,10 @@ def mock_concurrency():
     mock = MagicMock()
     mock.acquire_session_slot = AsyncMock(return_value=True)
     mock.acquire_prefill_slot = AsyncMock(return_value=True)
+    mock.acquire_request_slot = AsyncMock(return_value=True)
     mock.try_acquire_session_slot = MagicMock(return_value=True)
     mock.try_acquire_prefill_slot = MagicMock(return_value=True)
+    mock.try_acquire_request_slot = MagicMock(return_value=True)
     mock.release_session_slot = MagicMock()
     return mock
 
@@ -258,13 +260,16 @@ class TestBasicCreditIssuance:
     async def test_turn_admission_refusal_releases_acquired_slots(
         self, credit_issuer, mock_concurrency, mock_progress, mock_router
     ):
-        """A quota refusal happens after acquisition and must release both slots."""
+        """A quota refusal happens after acquisition and must release every slot."""
         credit_issuer.set_turn_admission(lambda _turn: False)
 
         result = await credit_issuer.issue_credit(make_turn())
 
         assert result is False
         mock_concurrency.release_prefill_slot.assert_called_once_with(
+            CreditPhase.PROFILING
+        )
+        mock_concurrency.release_request_slot.assert_called_once_with(
             CreditPhase.PROFILING
         )
         mock_concurrency.release_session_slot.assert_called_once_with(
@@ -287,13 +292,16 @@ class TestBasicCreditIssuance:
         mock_concurrency.release_prefill_slot.assert_called_once_with(
             CreditPhase.PROFILING
         )
+        mock_concurrency.release_request_slot.assert_called_once_with(
+            CreditPhase.PROFILING
+        )
         mock_concurrency.release_session_slot.assert_called_once_with(
             CreditPhase.PROFILING
         )
         mock_progress.increment_sent.assert_not_called()
         mock_router.send_credit.assert_not_called()
 
-    async def test_child_turn_admission_refusal_releases_prefill_slot(
+    async def test_child_turn_admission_refusal_releases_request_and_prefill_slots(
         self, credit_issuer, mock_concurrency, mock_progress, mock_router
     ):
         """DAG children share the same quota gate without owning a session slot."""
@@ -312,6 +320,9 @@ class TestBasicCreditIssuance:
 
         assert result is ChildDispatchResult.REJECTED
         mock_concurrency.release_prefill_slot.assert_called_once_with(
+            CreditPhase.PROFILING
+        )
+        mock_concurrency.release_request_slot.assert_called_once_with(
             CreditPhase.PROFILING
         )
         mock_concurrency.release_session_slot.assert_not_called()
@@ -337,6 +348,9 @@ class TestBasicCreditIssuance:
 
         assert result is ChildDispatchResult.DEFERRED
         mock_concurrency.release_prefill_slot.assert_called_once_with(
+            CreditPhase.PROFILING
+        )
+        mock_concurrency.release_request_slot.assert_called_once_with(
             CreditPhase.PROFILING
         )
         mock_concurrency.release_session_slot.assert_not_called()
@@ -473,12 +487,17 @@ class TestSlotAcquisitionFailures:
 
 
 class _PrefillFailConcurrency:
-    """Session slot succeeds; prefill always fails. Counts session releases."""
+    """Session + request slots succeed; prefill always fails. Counts releases."""
 
     def __init__(self) -> None:
         self.session_releases = 0
+        self.request_releases = 0
+        self.prefill_releases = 0
 
     async def acquire_session_slot(self, phase: CreditPhase, can_proceed) -> bool:
+        return True
+
+    async def acquire_request_slot(self, phase: CreditPhase, can_proceed) -> bool:
         return True
 
     async def acquire_prefill_slot(self, phase: CreditPhase, can_proceed) -> bool:
@@ -487,11 +506,20 @@ class _PrefillFailConcurrency:
     def try_acquire_session_slot(self, phase: CreditPhase, can_proceed) -> bool:
         return True
 
+    def try_acquire_request_slot(self, phase: CreditPhase, can_proceed) -> bool:
+        return True
+
     def try_acquire_prefill_slot(self, phase: CreditPhase, can_proceed) -> bool:
         return False
 
     def release_session_slot(self, phase: CreditPhase) -> None:
         self.session_releases += 1
+
+    def release_request_slot(self, phase: CreditPhase) -> None:
+        self.request_releases += 1
+
+    def release_prefill_slot(self, phase: CreditPhase) -> None:
+        self.prefill_releases += 1
 
 
 # =============================================================================
@@ -1053,6 +1081,9 @@ class TestDispatchJoinTurnNoRequest:
 
         assert result is ChildDispatchResult.DEFERRED
         mock_concurrency.release_prefill_slot.assert_called_once_with(
+            CreditPhase.PROFILING
+        )
+        mock_concurrency.release_request_slot.assert_called_once_with(
             CreditPhase.PROFILING
         )
         mock_progress.increment_sent.assert_not_called()

@@ -130,6 +130,15 @@ def _warmup_ramps(w: dict[str, Any], cli: CLIConfig, s: set[str]) -> None:
         w["rate_ramp"] = {"duration": rr}
 
 
+def _warmup_concurrency_caps(w: dict[str, Any], cli: CLIConfig, s: set[str]) -> None:
+    """Copy prefill/request caps, preferring the warmup_* flag over the profiling one."""
+    for field in ("prefill_concurrency", "request_concurrency"):
+        if f"warmup_{field}" in s:
+            w[field] = getattr(cli, f"warmup_{field}")
+        elif field in s:
+            w[field] = getattr(cli, field)
+
+
 def build_warmup(cli: CLIConfig, *, base_warmup: bool = False) -> dict[str, Any] | None:
     """Build a warmup phase dict from CLIConfig, or return None.
 
@@ -180,10 +189,7 @@ def build_warmup(cli: CLIConfig, *, base_warmup: bool = False) -> dict[str, Any]
         _warmup_pattern_type(w, cli, s)
     _warmup_ramps(w, cli, s)
     _apply_agentic_replay_fields(w, cli)
-    if "warmup_prefill_concurrency" in s:
-        w["prefill_concurrency"] = cli.warmup_prefill_concurrency
-    elif "prefill_concurrency" in s:
-        w["prefill_concurrency"] = cli.prefill_concurrency
+    _warmup_concurrency_caps(w, cli, s)
     if cli.warmup_grace_period is not None:
         # grace_period is a duration-phase concept (a tail on top of ``duration``);
         # PhaseConfig rejects it without ``duration`` set. Raise a targeted error
