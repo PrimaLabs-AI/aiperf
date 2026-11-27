@@ -17,6 +17,7 @@ from aiperf.common.messages.worker_messages import WorkerStatusSummaryMessage
 from aiperf.common.models import (
     ProcessHealth,
     ProcessHealthAggregates,
+    WorkerSessionStats,
     WorkerTaskStats,
 )
 from aiperf.common.worker_status_rank import STATUS_RANK, worst_status
@@ -79,6 +80,9 @@ class WorkerStatusInfo:
     last_high_load_ns: int | None = None
     """Time the worker last entered HIGH_LOAD status, in nanoseconds."""
 
+    session_stats: WorkerSessionStats | None = None
+    """The worker's last reported session cache contents, for the memory report."""
+
 
 def build_worker_status_summary(
     service_id: str,
@@ -127,6 +131,7 @@ def update_worker_status(
 
     info.health = message.health
     info.task_stats = message.task_stats
+    info.session_stats = message.session_stats
 
     aggregates = info.health_aggregates
     aggregates.memory_usage.update(message.health.memory_usage)

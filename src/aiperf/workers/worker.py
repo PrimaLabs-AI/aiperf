@@ -1396,6 +1396,7 @@ class Worker(BaseComponentService, ProcessHealthMixin):
                 update={"stream_chunks_received": stream_chunks}
             ),
             pod_index=self._pod_index,
+            session_stats=self.session_manager.stats(),
         )
 
     async def _on_credit_message(self, message: RouterToWorkerMessage) -> None:
