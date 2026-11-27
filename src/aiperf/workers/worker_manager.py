@@ -15,6 +15,7 @@ from aiperf.common.hooks import background_task, on_message, on_start
 from aiperf.common.messages import WorkerHealthMessage
 from aiperf.common.models import WorkerSessionStats
 from aiperf.plugin.enums import ServiceType
+from aiperf.workers.session_manager import IDLE_SESSION_SECONDS
 from aiperf.workers.worker_group_state import (
     WorkerStatusInfo,
     build_worker_status_summary,
@@ -180,14 +181,21 @@ class WorkerManager(BaseComponentService):
             f"total, largest {_gib(biggest.health.memory_usage)} ({biggest.worker_id}). "
             f"Session caches: {total.sessions} sessions ({total.pinned_sessions} pinned for "
             f"FORK children, {total.pending_fork_sessions} of them past their last turn; "
-            f"{total.idle_sessions} idle > 300 s), {total.conversations} conversations "
-            f"~{_gib(total.conversation_chars)} of prompt text, "
-            f"~{_gib(total.response_chars)} of responses"
+            f"{total.idle_sessions} idle > {IDLE_SESSION_SECONDS:.0f} s), "
+            f"{total.conversations} conversations with ~{_mchars(total.conversation_chars)} "
+            f"of prompt text, ~{_mchars(total.response_chars)} of responses "
+            "(character counts, not memory)"
         )
 
 
 def _gib(n: int) -> str:
     return f"{n / 2**30:.2f} GiB"
+
+
+def _mchars(n: int) -> str:
+    """Characters in millions. Python's in-memory size of the same content
+    (str objects, raw_messages dicts and lists) is several times larger."""
+    return f"{n / 1e6:.1f}M chars"
 
 
 def main() -> None:
