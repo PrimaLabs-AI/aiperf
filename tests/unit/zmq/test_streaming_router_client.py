@@ -13,13 +13,14 @@ import zmq
 from aiperf.common.enums import LifecycleState
 from aiperf.common.exceptions import NotInitializedError
 from aiperf.credit.messages import (
-    WorkerReady,
+    WorkerDispatchable,
     WorkerToRouterMessage,
 )
 from aiperf.credit.structs import (
     Credit,
 )
 from aiperf.zmq.streaming_router_client import ZMQStreamingRouterClient
+from tests.harness.utils import EVENT_WAIT_HANG_GUARD_S
 
 
 class TestZMQStreamingRouterClientInitialization:
@@ -181,7 +182,7 @@ class TestZMQStreamingRouterClientReceiver:
     async def test_receiver_calls_handler_on_worker_ready(
         self, streaming_router_test_helper, sample_worker_ready, create_callback_tracker
     ):
-        """Test that receiver calls handler when WorkerReady arrives."""
+        """Test that receiver calls handler when WorkerDispatchable arrives."""
         identity = "worker-1"
         callback, event, received = create_callback_tracker()
 
@@ -202,11 +203,11 @@ class TestZMQStreamingRouterClientReceiver:
             client.register_receiver(test_handler)
             await client.start()
 
-            await asyncio.wait_for(event.wait(), timeout=1.0)
+            await asyncio.wait_for(event.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
             assert len(received) == 1
             recv_identity, recv_message = received[0]
             assert recv_identity == identity
-            assert isinstance(recv_message, WorkerReady)
+            assert isinstance(recv_message, WorkerDispatchable)
             assert recv_message.worker_id == sample_worker_ready.worker_id
 
     @pytest.mark.asyncio
@@ -296,7 +297,7 @@ class TestZMQStreamingRouterClientReceiver:
             client.register_receiver(test_handler)
             await client.start()
 
-            await asyncio.wait_for(event.wait(), timeout=1.0)
+            await asyncio.wait_for(event.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
             assert len(received) == 1
             recv_identity, _ = received[0]
             assert recv_identity == ""  # Empty identity

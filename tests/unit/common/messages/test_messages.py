@@ -1,24 +1,34 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import base64
 import json
 import time
 
 import orjson
 import pytest
+from pytest import param
 
 from aiperf.common.enums import LifecycleState, MessageType
 from aiperf.common.messages import (
+    ConnectionProbeMessage,
     ErrorMessage,
     HeartbeatMessage,
-    ShutdownCommand,
-    StatusMessage,
+    InferenceResultsMessage,
+    Message,
 )
-from aiperf.common.models import ErrorDetails
+from aiperf.common.models import (
+    AwsEventStreamMessage,
+    BinaryResponse,
+    ErrorDetails,
+    RequestRecord,
+    SSEMessage,
+    TextResponse,
+)
 from aiperf.plugin.enums import ServiceType
 
 
-def test_status_message():
-    message = StatusMessage(
+def test_heartbeat_message():
+    message = HeartbeatMessage(
         state=LifecycleState.RUNNING,
         service_id="test",
         service_type=ServiceType.WORKER,
@@ -26,7 +36,7 @@ def test_status_message():
         request_id="test",
     )
     assert message.model_dump(exclude_none=True) == {
-        "message_type": MessageType.STATUS,
+        "message_type": MessageType.HEARTBEAT,
         "state": LifecycleState.RUNNING,
         "service_id": "test",
         "service_type": ServiceType.WORKER,
@@ -34,10 +44,10 @@ def test_status_message():
         "request_id": "test",
     }
     assert json.loads(message.model_dump_json(exclude_none=True)) == json.loads(
-        '{"message_type":"status","state":"running","service_id":"test","service_type":"worker","request_ns":1234567890,"request_id":"test"}'
+        '{"message_type":"heartbeat","state":"running","service_id":"test","service_type":"worker","request_ns":1234567890,"request_id":"test"}'
     )
 
-    message = StatusMessage(
+    message = HeartbeatMessage(
         state=LifecycleState.INITIALIZED,
         request_ns=1234567890,
         request_id=None,
@@ -45,26 +55,91 @@ def test_status_message():
         service_type=ServiceType.WORKER,
     )
     assert message.model_dump(exclude_none=True) == {
-        "message_type": MessageType.STATUS,
+        "message_type": MessageType.HEARTBEAT,
         "state": LifecycleState.INITIALIZED,
         "service_id": "test",
         "service_type": ServiceType.WORKER,
         "request_ns": 1234567890,
     }
     assert json.loads(message.model_dump_json(exclude_none=True)) == json.loads(
-        '{"message_type":"status","state":"initialized","service_id":"test","service_type":"worker","request_ns":1234567890}'
+        '{"message_type":"heartbeat","state":"initialized","service_id":"test","service_type":"worker","request_ns":1234567890}'
     )
 
 
+class TestBinaryInferenceResultsMessage:
+    """Binary response bodies survive the worker results-message boundary."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            param(bytes(range(256)), id="all-bytes"),
+            param(b"a\x00b", id="embedded-nul"),
+            param(b"", id="empty"),
+            param(b"hello", id="ascii"),
+            param("café".encode(), id="utf8"),
+        ],
+    )  # fmt: skip
+    def test_binary_response_message_roundtrip_preserves_bytes(
+        self, body: bytes
+    ) -> None:
+        """Each message-reader route restores the exact base64-encoded body."""
+        original = InferenceResultsMessage(
+            service_id="worker-1",
+            record=RequestRecord(
+                responses=[BinaryResponse(123, body, "image/png")],
+            ),
+        )
+
+        wire = original.to_json_bytes()
+        dumped = orjson.loads(wire)
+        assert dumped["record"]["responses"][0]["raw_bytes"] == (
+            base64.urlsafe_b64encode(body).decode("ascii")
+        )
+        for restored in (
+            Message.from_json(wire),
+            Message.from_json(dumped),
+            InferenceResultsMessage.model_validate_json(wire),
+        ):
+            assert isinstance(restored, InferenceResultsMessage)
+            response = restored.record.responses[0]
+            assert isinstance(response, BinaryResponse)
+            assert response.raw_bytes == body
+            assert response.perf_ns == 123
+            assert response.content_type == "image/png"
+        assert original.to_json_bytes() == wire
+        assert original.record.responses[0].raw_bytes == body
+
+    def test_mixed_response_message_roundtrip_preserves_types_and_contents(
+        self,
+    ) -> None:
+        """Binary encoding preserves sibling response types and their contents."""
+        responses = [
+            BinaryResponse(1, b"\xff\xfe", "image/png"),
+            TextResponse(2, "café", "text/plain"),
+            SSEMessage.parse('data: {"delta":"token"}\n\n', perf_ns=3),
+            AwsEventStreamMessage(4, '{"delta":"token"}', b'data: {"delta":"token"}'),
+        ]
+        original = InferenceResultsMessage(
+            service_id="worker-1", record=RequestRecord(responses=responses)
+        )
+
+        restored = Message.from_json(original.to_json_bytes())
+
+        assert [type(response) for response in restored.record.responses] == [
+            type(response) for response in responses
+        ]
+        assert restored.record.responses == responses
+
+
 class TestBaseStatusMessageTimestamp:
-    """Tests for BaseStatusMessage default_factory timestamp behavior."""
+    """Tests for BaseHeartbeatMessage default_factory timestamp behavior."""
 
     def test_request_ns_differs_between_instances(self):
         """Each instance gets its own timestamp via default_factory, not a shared class-level value."""
         import sys
         import time
 
-        msg1 = StatusMessage(
+        msg1 = HeartbeatMessage(
             state=LifecycleState.RUNNING,
             service_id="svc-1",
             service_type=ServiceType.WORKER,
@@ -78,7 +153,7 @@ class TestBaseStatusMessageTimestamp:
             deadline_ns = time.time_ns() + 100_000_000  # 100ms upper bound
             while time.time_ns() == start_ns and time.time_ns() < deadline_ns:
                 pass
-        msg2 = StatusMessage(
+        msg2 = HeartbeatMessage(
             state=LifecycleState.RUNNING,
             service_id="svc-2",
             service_type=ServiceType.WORKER,
@@ -100,7 +175,7 @@ class TestBaseStatusMessageTimestamp:
 
     def test_explicit_request_ns_not_overwritten(self):
         """Explicitly provided request_ns is preserved."""
-        msg = StatusMessage(
+        msg = HeartbeatMessage(
             state=LifecycleState.RUNNING,
             service_id="svc",
             service_type=ServiceType.WORKER,
@@ -114,7 +189,7 @@ class TestMessageToJsonBytes:
 
     def test_to_json_bytes_returns_bytes(self):
         """Test that to_json_bytes() returns bytes type."""
-        message = ShutdownCommand(
+        message = ConnectionProbeMessage(
             service_id="test-service",
             request_id="test-request",
         )
@@ -124,7 +199,7 @@ class TestMessageToJsonBytes:
     def test_to_json_bytes_excludes_none_fields(self):
         """Test that to_json_bytes() automatically excludes None fields."""
         # Create message with some None fields
-        message = StatusMessage(
+        message = HeartbeatMessage(
             state=LifecycleState.RUNNING,
             service_id="test",
             service_type=ServiceType.WORKER,
@@ -142,7 +217,7 @@ class TestMessageToJsonBytes:
 
     def test_to_json_bytes_includes_non_none_fields(self):
         """Test that to_json_bytes() includes all non-None fields."""
-        message = StatusMessage(
+        message = HeartbeatMessage(
             state=LifecycleState.INITIALIZED,
             service_id="test-service",
             service_type=ServiceType.WORKER_MANAGER,
@@ -153,7 +228,7 @@ class TestMessageToJsonBytes:
         json_bytes = message.to_json_bytes()
         parsed = orjson.loads(json_bytes)
 
-        assert parsed["message_type"] == "status"
+        assert parsed["message_type"] == "heartbeat"
         assert parsed["state"] == "initialized"
         assert parsed["service_id"] == "test-service"
         assert parsed["service_type"] == "worker_manager"
@@ -182,7 +257,7 @@ class TestMessageToJsonBytes:
 
     def test_to_json_bytes_equivalent_to_model_dump_json(self):
         """Test that to_json_bytes() produces equivalent output to model_dump_json(exclude_none=True)."""
-        message = ShutdownCommand(
+        message = ConnectionProbeMessage(
             service_id="controller",
             request_id="shutdown-001",
         )
@@ -260,7 +335,7 @@ class TestMessageToJsonBytes:
 
     def test_to_json_bytes_multiple_messages_independence(self):
         """Test that to_json_bytes() calls don't interfere with each other."""
-        msg1 = ShutdownCommand(service_id="service-1", request_id="req-1")
+        msg1 = ConnectionProbeMessage(service_id="service-1", request_id="req-1")
         msg2 = HeartbeatMessage(
             service_id="service-2",
             service_type=ServiceType.WORKER,
@@ -275,7 +350,7 @@ class TestMessageToJsonBytes:
         assert bytes1 != bytes2
 
         # Each should deserialize to correct type
-        restored1 = ShutdownCommand.from_json(bytes1)
+        restored1 = ConnectionProbeMessage.from_json(bytes1)
         restored2 = HeartbeatMessage.from_json(bytes2)
 
         assert restored1.service_id == "service-1"
@@ -283,7 +358,7 @@ class TestMessageToJsonBytes:
 
     def test_to_json_bytes_uses_orjson(self):
         """Test that to_json_bytes() output is valid orjson format."""
-        message = StatusMessage(
+        message = HeartbeatMessage(
             state=LifecycleState.RUNNING,
             service_id="test",
             service_type=ServiceType.WORKER,
@@ -299,7 +374,7 @@ class TestMessageToJsonBytes:
 
     def test_to_json_bytes_empty_optional_fields(self):
         """Test to_json_bytes() with minimal required fields only."""
-        message = ShutdownCommand(
+        message = ConnectionProbeMessage(
             service_id="minimal",
             # request_id omitted (None by default)
         )
@@ -315,15 +390,7 @@ class TestMessageToJsonBytes:
     @pytest.mark.parametrize(
         "message_type,kwargs",
         [
-            (ShutdownCommand, {"service_id": "test"}),
-            (
-                StatusMessage,
-                {
-                    "service_id": "test",
-                    "service_type": ServiceType.WORKER,
-                    "state": LifecycleState.RUNNING,
-                },
-            ),
+            (ConnectionProbeMessage, {"service_id": "test"}),
             (
                 HeartbeatMessage,
                 {
@@ -388,7 +455,7 @@ class TestMessageStringRepresentation:
         [
             # Test None field exclusion
             (
-                StatusMessage(
+                HeartbeatMessage(
                     state=LifecycleState.RUNNING,
                     service_id="test",
                     service_type=ServiceType.WORKER,

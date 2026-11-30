@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import orjson
 
 from aiperf.accuracy.models import AccuracySummary, ProcessAccuracyResult
 from aiperf.common.accumulator_protocols import (
@@ -18,11 +23,19 @@ from aiperf.common.accumulator_protocols import (
 from aiperf.common.aiperf_logger import AIPerfLogger
 from aiperf.common.base_component_service import BaseComponentService
 from aiperf.common.constants import NANOS_PER_SECOND
+from aiperf.common.control_structs import (
+    Command,
+    CommandAck,
+    CommandErr,
+    CommandOk,
+    CommandUnhandled,
+)
 from aiperf.common.enums import (
     CommAddress,
     CommandType,
     CreditPhase,
     MessageType,
+    ProfileCancelReason,
     make_result_producer_capability,
 )
 from aiperf.common.environment import Environment
@@ -33,39 +46,40 @@ from aiperf.common.messages import (
     NetworkLatencyRecordMessage,
     ProcessAccuracyResultMessage,
     ProcessAllResultsMessage,
-    ProcessRecordsCommand,
     ProcessRecordsResultMessage,
-    ProcessServerMetricsResultMessage,
     ProcessTelemetryResultMessage,
-    ProfileCancelCommand,
-    ProfileCompleteCommand,
-    RealtimeMetricsCommand,
     RealtimeMetricsMessage,
+    RealtimeServerMetricsMessage,
     RecordsMessage,
     RecordsProcessingStatsMessage,
-    ServerMetricsRecordMessage,
-    StartRealtimeTelemetryCommand,
     TelemetryRecordsMessage,
+    WorkerGroupStatsMessage,
+    WorkerHealthMessage,
 )
 from aiperf.common.messages.inference_messages import MetricRecordsData
 from aiperf.common.mixins import PullClientMixin
 from aiperf.common.models import (
+    BasePhaseStats,
     BranchStats,
+    CreditPhaseStats,
     ErrorDetails,
     ErrorDetailsCount,
     MetricResult,
     PhaseProfileResults,
     PhaseRecordsStats,
     ProcessRecordsResult,
-    ProcessServerMetricsResult,
     ProcessTelemetryResult,
+    ProfileMetricDurationCoverage,
     ProfileResults,
     TimesliceResult,
     WorkerProcessingStats,
 )
+from aiperf.common.results_markers import CHECKPOINTS_DIR_NAME
+from aiperf.common.scenario.registry import get_scenario
 from aiperf.common.types import MetricTagT
 from aiperf.common.utils import yield_to_event_loop
 from aiperf.config.comm import ZMQDualBindConfig
+from aiperf.config.dataset.truncation import end_conversation_on_truncation_enabled
 from aiperf.credit.messages import (
     CreditPhaseCompleteMessage,
     CreditPhaseProgressMessage,
@@ -88,8 +102,12 @@ from aiperf.plugin.enums import (
     UIType,
 )
 from aiperf.records import records_manager_processing
-from aiperf.records.dataset_gate import await_dataset_configured
+from aiperf.records.dataset_gate import DatasetConfigCatchUp, await_dataset_configured
 from aiperf.records.error_tracker import ErrorTracker
+from aiperf.records.records_manager_export import (
+    build_checkpoint_snapshot,
+    write_json_file_atomic,
+)
 from aiperf.records.records_manager_processing import (
     LoadedAnalyzer,
     generate_realtime_metrics,
@@ -98,11 +116,59 @@ from aiperf.records.records_manager_processing import (
     load_stream_exporters,
 )
 from aiperf.records.records_tracker import RecordsTracker
-from aiperf.server_metrics.protocols import ServerMetricsAccumulatorProtocol
 
 if TYPE_CHECKING:
     from aiperf.config.config import BenchmarkConfig
     from aiperf.config.resolution.plan import BenchmarkRun
+
+
+ERROR_FATAL_DETAIL_KEY = "fatal"
+"""``ErrorDetails.details`` key classifying an aggregation-side error.
+
+``True`` means the run produced no trustworthy results and must terminate as a
+failure; ``False`` (or absent) means the error is diagnostic only -- report it,
+but never suppress an otherwise valid export because of it.
+"""
+
+_PROFILE_METRIC_COVERAGE_ERROR = "ProfileMetricCoverageError"
+_PROFILE_METRIC_COVERAGE_VALIDATION_ERROR = "ProfileMetricCoverageValidationError"
+_PROFILE_METRIC_COVERAGE_REASON = "insufficient_profile_metric_coverage"
+_PROFILE_METRIC_COVERAGE_VALIDATION_REASON = "profile_metric_coverage_validation_failed"
+
+
+def _profile_metric_coverage_reasons(
+    fatal_errors: Sequence[ErrorDetails],
+) -> list[str]:
+    """Translate coverage failures to stable runtime submission reason tags."""
+    error_types = {error.type for error in fatal_errors}
+    reasons: list[str] = []
+    if _PROFILE_METRIC_COVERAGE_ERROR in error_types:
+        reasons.append(_PROFILE_METRIC_COVERAGE_REASON)
+    if _PROFILE_METRIC_COVERAGE_VALIDATION_ERROR in error_types:
+        reasons.append(_PROFILE_METRIC_COVERAGE_VALIDATION_REASON)
+    return reasons
+
+
+def build_failed_request_abort_config(
+    profiling_phases: Sequence[Any],
+) -> tuple[dict[int, float | None], dict[int, int]]:
+    """Map each profiling phase's index to its abort threshold and grace floor.
+
+    ``failed_request_threshold`` and ``concurrency`` are per-phase config fields
+    (``config/phases.py``), so a multi-phase run must evaluate each phase against
+    its own configuration rather than against the first phase's. Keys are
+    ``profiling_index`` values -- the index among profiling-kind phases carried
+    on every record's metadata -- not absolute phase indices.
+    """
+    thresholds: dict[int, float | None] = {}
+    grace_floors: dict[int, int] = {}
+    for profiling_index, phase in enumerate(profiling_phases):
+        thresholds[profiling_index] = phase.failed_request_threshold
+        concurrency = phase.concurrency
+        grace_floors[profiling_index] = max(
+            int(concurrency) if isinstance(concurrency, (int, float)) else 1, 10
+        )
+    return thresholds, grace_floors
 
 
 _LATENCY_LINE_LABELS: tuple[tuple[str, str], ...] = (
@@ -388,7 +454,8 @@ class ErrorTrackingState:
     """State container for tracking errors with counts and thread-safe access.
 
     Provides common error tracking functionality for all metrics subsystems
-    (telemetry, server metrics, regular metrics).
+    still owned by this manager (GPU telemetry, network latency); server
+    metrics moved to the dedicated ServerMetricsManager.
     """
 
     error_counts: dict[ErrorDetails, int] = field(
@@ -447,13 +514,303 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         phase_kind = "warmup" if phase == CreditPhase.WARMUP else "profiling"
         return sum(1 for cfg_phase in phases if cfg_phase.kind == phase_kind) > 1
 
-    def _has_multiple_profiling_phases(self) -> bool:
-        """Return whether this run has more than one profiling-kind phase."""
-        return self._has_multiple_phase_instances(CreditPhase.PROFILING)
+    def _can_finalize_phase(self, phase: CreditPhase) -> bool:
+        """Return whether final result processing can start for a phase kind.
+
+        Profiling results span every profiling phase in the run, so only the
+        run-level credits-complete signal proves that no later named phase can
+        contribute records. Warmup completion remains phase-local.
+        """
+        return phase != CreditPhase.PROFILING or self._credits_complete_received
 
     def _check_all_records_received(self, phase: CreditPhase) -> bool:
         """Check record completion for a phase kind."""
         return self._records_tracker.check_and_set_all_records_received_for_phase(phase)
+
+    def _remember_profiling_credit_stats(self, stats: BasePhaseStats) -> None:
+        """Keep the newest profiling credit-phase snapshot for the watchdog.
+
+        ``RecordsTracker.create_aggregate_stats_for_phase`` returns a
+        ``PhaseRecordsStats``, which counts *records* and has no
+        ``in_flight_requests``/``requests_completed``. Only the credit side
+        tracks what was sent versus what came back, so the watchdog reads this
+        snapshot instead.
+
+        Keyed by ``phase_index`` rather than held in a single slot: under
+        ``seamless`` a later profiling phase starts while the previous one
+        drains, and both keep publishing every interval. Sharing one slot let
+        the two interleave, and because each carries its own
+        ``requests_completed`` the count moved on nearly every tick -- which
+        reads as progress and resets the stall clock, so a stuck request in
+        either phase was never caught.
+        """
+        if isinstance(stats, CreditPhaseStats) and stats.phase == CreditPhase.PROFILING:
+            self._latest_profiling_credit_stats[stats.phase_index] = stats
+
+    def _stream_activity_since_last_check(self) -> bool:
+        """Whether any worker's streamed-chunk count changed since the previous tick.
+
+        A long generation completes nothing for minutes while it streams, so
+        completions alone cannot tell it from a request that will never
+        return. Compared per worker, not as a sum, so a restarted worker's
+        drop cannot cancel out another worker's gain; any change, including
+        that drop, means the run is not frozen. A worker that stops reporting
+        keeps its last value and so never reads as activity.
+        """
+        current = self._worker_stream_chunks
+        last = self._progress_stall_last_stream_chunks
+        if all(count == last.get(worker_id, 0) for worker_id, count in current.items()):
+            return False
+        self._progress_stall_last_stream_chunks = dict(current)
+        return True
+
+    def _longest_stalled_phase(
+        self, now: float, *, streaming: bool = False
+    ) -> tuple[int | None, CreditPhaseStats, float] | None:
+        """The profiling phase stuck longest, or ``None`` if all are moving.
+
+        Each phase is judged on its own counters, and advances its own clock as
+        a side effect. A single shared clock cannot work here: under
+        ``seamless`` two profiling phases publish concurrently, and either one
+        alone failing to complete is enough to hang the run.
+
+        ``streaming`` is process-wide, not attributable to a request or a
+        phase, so it resets every phase's clock. A request stuck alongside one
+        that is still streaming, in any phase, is therefore caught once that
+        streaming stops, not before.
+        """
+        worst: tuple[int | None, CreditPhaseStats, float] | None = None
+        for phase_index, stats in self._latest_profiling_credit_stats.items():
+            # A missing entry reads as "never seen", so the first sight of a
+            # phase starts its clock rather than judging it.
+            progressed = streaming or (
+                stats.requests_completed
+                != self._progress_stall_last_total.get(phase_index)
+            )
+            if stats.in_flight_requests <= 0 or progressed:
+                # Nothing outstanding, or progress since the last tick. Reset
+                # this phase's clock so a quiet stretch does not accumulate
+                # toward a later, unrelated stall.
+                self._progress_stall_last_total[phase_index] = stats.requests_completed
+                self._progress_stall_since[phase_index] = now
+                continue
+            stalled_for = now - self._progress_stall_since.get(phase_index, now)
+            if worst is None or stalled_for > worst[2]:
+                worst = (phase_index, stats, stalled_for)
+        return worst
+
+    @background_task(
+        interval=lambda self: Environment.RECORD.PROGRESS_STALL_CHECK_INTERVAL,
+        immediate=False,
+    )
+    async def _watch_for_progress_stall(self) -> None:
+        """Fail a run whose in-flight requests stop completing.
+
+        Distinct from :meth:`_watch_for_record_stall`, which handles aggregation
+        falling behind *after* every credit has come back and finalizes with
+        partial results. Here no credit ever comes back: a request that is
+        dispatched and never completes leaves ``final_requests_completed``
+        unset, so the completion barrier is not merely unmet but unevaluable,
+        and nothing downstream can re-trigger it.
+        ``--request-timeout-seconds`` is not a backstop -- it defaults to six
+        hours and never applies to a request that was never dispatched.
+
+        The condition is "requests are in flight and none are completing", not
+        "no records arrived". Zero records is normal and expected whenever
+        nothing is pending: a low request rate, a fixed-schedule replay sitting
+        in a recorded idle gap, a slow dataset build. Only an outstanding
+        request that never lands is a stall, and that is what makes the run
+        unable to finish on its own.
+
+        That also removes the need to gate on phase completion. A completed
+        phase has nothing in flight, and ``_complete_credit_phases`` holds the
+        phase *kind*, so gating on it would have disarmed the watchdog for
+        every profiling phase after the first in a multi-phase run.
+        """
+        timeout = Environment.RECORD.PROGRESS_STALL_TIMEOUT
+        if timeout <= 0:
+            raise asyncio.CancelledError("progress stall watchdog disabled")
+        if not self._profiling_started:
+            return
+
+        if not self._latest_profiling_credit_stats:
+            # No profiling progress has been reported yet; there is nothing to
+            # judge, and no clock may start before the first snapshot.
+            return
+
+        worst = self._longest_stalled_phase(
+            time.monotonic(), streaming=self._stream_activity_since_last_check()
+        )
+        if worst is None:
+            return
+        stalled_index, stats, stalled_for = worst
+        in_flight = stats.in_flight_requests
+        total = stats.requests_completed
+        phase_label = "" if stalled_index is None else f" in phase {stalled_index}"
+
+        if stalled_for < timeout:
+            # Stay quiet until a full check interval has genuinely elapsed:
+            # the tick right after the clock resets would otherwise report
+            # "0s with no completion", which reads as alarming and is not.
+            if stalled_for >= Environment.RECORD.PROGRESS_STALL_CHECK_INTERVAL:
+                self.warning(
+                    f"{in_flight:,} request(s) in flight{phase_label} with no "
+                    f"completion or streamed response data for {stalled_for:.0f}s "
+                    f"({total:,} completed so far). "
+                    f"Failing at {timeout:.0f}s "
+                    "(AIPERF_RECORD_PROGRESS_STALL_TIMEOUT=0 to wait "
+                    "indefinitely)."
+                )
+            return
+
+        # Raising here would only be logged: @background_task defaults to
+        # stop_on_error=False, so the task would retry forever and the run
+        # would still hang -- the exact outcome this watchdog exists to end.
+        # Cancel rather than publish a terminal result directly: a terminal
+        # result fills only the profile domain, and the controller would still
+        # wait on server_metrics, which cannot arrive until the profiling phase
+        # completes -- which the stuck request is what prevents.
+        if self._progress_stall_triggered:
+            return
+        self._progress_stall_triggered = True
+        await self._request_profile_cancel(
+            ProfileCancelReason.PROGRESS_STALL,
+            f"Benchmark stalled: {in_flight:,} request(s) in flight"
+            f"{phase_label} with no completion or streamed response data for "
+            f"{stalled_for:.0f}s ({total:,} completed). A "
+            f"request was dispatched but never returned, so the phase can "
+            f"never report complete. Set "
+            f"AIPERF_RECORD_PROGRESS_STALL_TIMEOUT=0 to disable this check.",
+        )
+
+    @background_task(
+        interval=lambda self: Environment.RECORD.CHECKPOINT_INTERVAL,
+        immediate=False,
+    )
+    async def _write_partial_checkpoint_task(self) -> None:
+        """Persist an in-flight progress snapshot for live inspection.
+
+        Kubernetes only: the sidecar and the operator's liveness heuristic are
+        the two readers, and neither exists locally. Skipped entirely when the
+        interval is 0.
+        """
+        if Environment.RECORD.CHECKPOINT_INTERVAL <= 0 or not self._is_kubernetes_run():
+            # Returning early only skips one iteration, and the background loop
+            # sleeps for the interval it is given -- an interval of 0 means the
+            # loop would spin tight on asyncio.sleep(0) for the whole run.
+            # Neither condition can change after startup, so end the task.
+            self.debug("Partial checkpoint task is disabled; stopping it")
+            raise asyncio.CancelledError("partial checkpoint task disabled")
+
+        snapshot = build_checkpoint_snapshot(self._records_tracker)
+        if snapshot["total_records"] == self._last_checkpoint_records:
+            return  # nothing moved; leave the file (and its mtime) alone
+        self._last_checkpoint_records = snapshot["total_records"]
+
+        path = (
+            Path(self.run.cfg.artifacts.dir)
+            / CHECKPOINTS_DIR_NAME
+            / "profile_export_partial.json"
+        )
+        try:
+            await asyncio.to_thread(
+                write_json_file_atomic, path, orjson.dumps(snapshot)
+            )
+        except OSError as e:  # noqa: BLE001 - a checkpoint is advisory; never fail the run
+            self.warning(f"Failed to write partial checkpoint: {e!r}")
+            return
+        self.debug(lambda: f"Wrote partial checkpoint to {path}")
+
+    def _is_kubernetes_run(self) -> bool:
+        """True when this process runs under the Kubernetes service manager."""
+        return str(self.run.cfg.runtime.service_run_type).lower() == "kubernetes"
+
+    def _realtime_metrics_publish_enabled(self) -> bool:
+        """True when a live consumer justifies publishing ``RealtimeMetricsMessage``.
+
+        ``--ui dashboard`` always publishes. Otherwise, a headless run still
+        needs the stream when something else is serving the web dashboard
+        over the same WebSocket: a local API server (``--api-port``) or a
+        Kubernetes-managed run. ``AIPERF_UI_REALTIME_METRICS_ENABLED`` is the
+        explicit escape hatch for any other case.
+        """
+        return (
+            self.run.cfg.ui_type == UIType.DASHBOARD
+            or self.run.cfg.runtime.api_port is not None
+            or self._is_kubernetes_run()
+            or Environment.UI.REALTIME_METRICS_ENABLED
+        )
+
+    @background_task(
+        interval=lambda self: Environment.RECORD.COMPLETION_STALL_CHECK_INTERVAL,
+        immediate=False,
+    )
+    async def _watch_for_record_stall(self) -> None:
+        """Finalize a stalled run instead of waiting on records that never come.
+
+        The completion barrier needs ``success + error >= final_requests_completed``
+        and is driven purely by record arrivals, so a request that completes
+        without ever producing a record leaves it permanently short with nothing
+        left to re-trigger it. That is not hypothetical: a worker pod that came
+        up without a dataset failed 1176 requests whose error records were never
+        aggregated, and the run sat at 24/1200 records forever with no timeout.
+
+        The worker-side lockstep guard and the dispatchability gate both exist to
+        stop that happening. This is the backstop for the case where something
+        breaks lockstep anyway: bound the wait on *no progress* (not elapsed
+        time, so slow aggregation is never cut short) and finalize loudly.
+        """
+        timeout = Environment.RECORD.COMPLETION_STALL_TIMEOUT
+        if (
+            not self._is_kubernetes_run()
+            or timeout <= 0
+            or not self._credits_complete_received
+        ):
+            return
+        if CreditPhase.PROFILING in self._all_records_received_phases:
+            return
+
+        total = self._records_tracker.total_records_for_phase(CreditPhase.PROFILING)
+        now = time.time_ns()
+        if total != self._stall_last_total_records:
+            self._stall_last_total_records = total
+            self._stall_last_progress_ns = now
+            return
+        if self._stall_last_progress_ns == 0:
+            self._stall_last_progress_ns = now
+            return
+
+        stalled_sec = (now - self._stall_last_progress_ns) / NANOS_PER_SECOND
+        if stalled_sec < timeout:
+            return
+
+        stats = self._records_tracker.create_aggregate_stats_for_phase(
+            CreditPhase.PROFILING
+        )
+        expected = stats.final_requests_completed
+        self.error(
+            f"Record aggregation stalled at {total:,} of {expected:,} records for "
+            f"{stalled_sec:.0f}s after all credits completed"
+            if expected is not None
+            else f"Record aggregation stalled at {total:,} records for {stalled_sec:.0f}s "
+            "after all credits completed"
+        )
+        self.error(
+            "Finalizing with the records received so far. Results are INCOMPLETE. "
+            "This means requests completed without emitting a record -- check the "
+            "worker pods for startup failures (a worker with no dataset fails every "
+            "credit it is given)."
+        )
+        # The log stream is not an artifact: without this the exported results
+        # are indistinguishable from a complete run at a fraction of the true
+        # throughput. Stamp the degradation onto ProfileResults instead.
+        self._incomplete_reason = (
+            f"Record aggregation stalled at {total:,} of "
+            f"{expected if expected is not None else 'unknown'} records for "
+            f"{stalled_sec:.0f}s after all credits completed; finalized with the "
+            "records received so far"
+        )
+        await self._handle_all_records_received_once(CreditPhase.PROFILING)
 
     def __init__(
         self,
@@ -489,6 +846,7 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             self.extra_capabilities += (make_result_producer_capability("accuracy"),)
 
         self._records_tracker = RecordsTracker()
+        self._last_checkpoint_records = -1
         self._error_tracker = ErrorTracker()
 
         # DatasetConfiguredNotification (SUB) and metric records (PULL) arrive on
@@ -496,6 +854,14 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         # this event so results processors are configured (e.g. accuracy task names)
         # before any record is accumulated.
         self._dataset_configured_event: asyncio.Event = asyncio.Event()
+        self._dataset_config_catch_up = DatasetConfigCatchUp(
+            request_client=self.comms.create_request_client(
+                address=CommAddress.DATASET_MANAGER_PROXY_FRONTEND,
+                bind=False,
+            ),
+            on_configured=self._on_dataset_configured,
+            service_id=self.service_id,
+        )
 
         self._previous_realtime_records: int | None = None
         # Server-metric snapshot from the prior realtime tick. The realtime block
@@ -503,36 +869,62 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         # queue depth) move even while the record count is momentarily static --
         # gating on record count alone froze the server row during lulls.
         self._previous_realtime_server_snapshot: dict[str, float] | None = None
+        self._latest_realtime_server_snapshot: dict[str, float] = {}
         # (completed_records, elapsed_seconds) from the prior realtime tick, used
         # to render the instantaneous (delta) RPS in the realtime stats block.
         self._prev_realtime_snapshot: tuple[int, float] | None = None
         self._prev_realtime_phase_index: int | None = None
 
-        # Latest BranchStats snapshot received via CreditPhaseCompleteMessage
-        # for the PROFILING phase. None for non-DAG runs (TimingManager
-        # publishes None when no BranchOrchestrator is wired). Spliced
-        # into ProfileResults when the records pipeline finalizes.
+        # Aggregate of all profiling-phase BranchStats received so far. None
+        # for non-DAG runs. The top-level profile summary spans every concrete
+        # profiling phase, so its branch counters do too.
         self._latest_branch_stats: BranchStats | None = None
 
-        # Per-phase BranchStats snapshots. Populated on every
-        # CreditPhaseCompleteMessage that carries a non-None
-        # ``branch_stats``; ``_snapshot_branch_stats`` reads back the
-        # value for a specific phase. Used by analyzer paths that need
-        # warmup vs profiling separation.
-        self._phase_branch_stats: dict[CreditPhase, BranchStats] = {}
+        # Per-concrete-phase BranchStats snapshots. The index is part of the
+        # key because named phase lists may contain several profiling phases.
+        self._phase_branch_stats: dict[tuple[CreditPhase, int | None], BranchStats] = {}
         self._complete_credit_phases: set[CreditPhase] = set()
         self._credits_complete_received = False
         self._all_records_received_phases: set[CreditPhase] = set()
+        # Stall watchdog state: last observed profiling record count and when it
+        # last advanced. Only consulted once credits are complete.
+        self._stall_last_total_records: int = -1
+        self._stall_last_progress_ns: int = 0
+        self._profiling_started = False
+        # Keyed by phase_index: under `seamless` a later profiling phase starts
+        # while the previous one drains, and both keep publishing.
+        self._progress_stall_last_total: dict[int | None, int] = {}
+        self._progress_stall_since: dict[int | None, float] = {}
+        # Latest profiling CreditPhaseStats per phase. The credit side is the
+        # only source of sent/completed/cancelled counts; the records tracker's
+        # PhaseRecordsStats carries record counts and has no notion of what is
+        # still in flight.
+        self._latest_profiling_credit_stats: dict[int | None, CreditPhaseStats] = {}
+        # Latest streamed-chunk count per worker, from WORKER_HEALTH and
+        # WORKER_GROUP_STATS. Keyed by worker id so a worker reported through
+        # both sources counts once.
+        self._worker_stream_chunks: dict[str, int] = {}
+        self._progress_stall_last_stream_chunks: dict[str, int] = {}
+        # Latch so a stalled run requests cancellation once, not every tick.
+        self._progress_stall_triggered: bool = False
+        # Set to a human-readable reason when the run is finalized without every
+        # expected record. Propagated onto ProfileResults.incomplete_reason.
+        self._incomplete_reason: str | None = None
 
         self._telemetry_state = ErrorTrackingState()
-        self._server_metrics_state = ErrorTrackingState()
+        self._telemetry_completion_expected = not self.run.cfg.gpu_telemetry_disabled
+        self._telemetry_final_sequence: int | None = None
+        self._telemetry_processed_high_water = 0
+        self._telemetry_processed_out_of_order: set[int] = set()
+        self._telemetry_completion_event = asyncio.Event()
+        if not self._telemetry_completion_expected:
+            self._telemetry_completion_event.set()
         self._skipped_context_overflow_counts_by_phase: dict[CreditPhase, int] = {
             CreditPhase.WARMUP: 0,
             CreditPhase.PROFILING: 0,
         }
 
         self._gpu_telemetry_accumulator: GPUTelemetryAccumulatorProtocol | None = None
-        self._server_metrics_accumulator: ServerMetricsAccumulatorProtocol | None = None
 
         # In-process accumulator for RTT probe samples. Computes the run-level
         # mean RTT delivered to MetricsAccumulator before summarize(). None unless
@@ -545,10 +937,10 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self._network_latency_state = ErrorTrackingState()
 
         self._accumulators: dict[AccumulatorType, AccumulatorProtocol] = (
-            load_accumulators(self)
+            load_accumulators(self, excluded_record_types={"server_metrics"})
         )
         self._stream_exporters: dict[StreamExporterType, StreamExporterProtocol] = (
-            load_stream_exporters(self)
+            load_stream_exporters(self, excluded_record_types={"server_metrics"})
         )
         # Summarize-time cross-accumulator analyzers (e.g. energy efficiency),
         # each carrying its live-instance and summary dependencies.
@@ -558,9 +950,9 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self._warned_missing_cache_reporting: bool = False
         self._log_routing_table()
 
-        # Single-flight guard for _process_results: the background finalize task,
-        # the PROCESS_RECORDS command, and PROFILE_CANCEL can all reach it and
-        # would otherwise double-publish and double-finalize stream exporters.
+        # Single-flight guard for _process_results: the background finalize task
+        # and PROFILE_CANCEL can both reach it and would otherwise double-publish
+        # and double-finalize stream exporters.
         self._process_results_lock = asyncio.Lock()
         self._processed_results: dict[CreditPhase, ProcessRecordsResult] = {}
 
@@ -572,23 +964,23 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self._gpu_telemetry_accumulator = self._accumulators.get(
             AccumulatorType.GPU_TELEMETRY
         )
-        self._server_metrics_accumulator = self._accumulators.get(
-            AccumulatorType.SERVER_METRICS
-        )
         self._accuracy_accumulator = self._accumulators.get(AccumulatorType.ACCURACY)
 
         # Failed-request abort threshold (AGENTIC_REPLAY, A5 #7): abort the run
-        # once the profiling failure ratio exceeds the configured threshold.
+        # once a profiling phase's failure ratio exceeds its configured
+        # threshold. Both the threshold and the concurrency-derived grace floor
+        # are per-phase fields, so they are resolved per profiling phase.
         profiling_phases = self.run.cfg.get_profiling_phases()
-        profiling_phase = profiling_phases[0] if profiling_phases else None
+        (
+            self._failed_request_thresholds,
+            self._failed_request_grace_floors,
+        ) = build_failed_request_abort_config(profiling_phases)
         self._failed_request_threshold: float | None = (
-            profiling_phase.failed_request_threshold if profiling_phase else None
+            self._failed_request_thresholds.get(0)
         )
-        conc_val = profiling_phase.concurrency if profiling_phase else None
-        self._failed_request_grace_floor = max(
-            int(conc_val) if isinstance(conc_val, (int, float)) else 1, 10
-        )
+        self._failed_request_grace_floor = self._failed_request_grace_floors.get(0, 10)
         self._failed_request_abort_triggered = False
+        self._cancel_finalize_task: asyncio.Task | None = None
 
     def _build_routing_table(self) -> dict[str, list[Any]]:
         """Build record_type string -> handler mapping from plugin metadata."""
@@ -688,49 +1080,144 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             handler_names = [handler.__class__.__name__ for handler in handlers]
             self.debug(lambda rt=record_type, hn=handler_names: f"  {rt} -> {hn}")
 
-    async def _maybe_trigger_failed_request_abort(self, phase: CreditPhase) -> None:
-        """Abort the run when the PROFILING failure rate exceeds the threshold.
+    def _resolve_failed_request_threshold(
+        self, profiling_index: int | None
+    ) -> float | None:
+        """Resolve the abort threshold owned by one concrete profiling phase."""
+        if profiling_index is None:
+            return self._failed_request_threshold
+        return self._failed_request_thresholds.get(
+            profiling_index, self._failed_request_threshold
+        )
 
-        No-op when ``--failed-request-threshold`` is unset, when this method
-        already fired once for this run, or when the total record count has
-        not yet crossed the grace floor (``max(concurrency, 10)``). Otherwise
-        broadcasts ProfileCancelCommand on the message bus -- the existing
-        cancel-path handlers in timing_manager, server_metrics manager, and
-        gpu_telemetry manager stop their work; this manager's own
-        _on_profile_cancel_command marks the phase cancelled and finalizes
-        results with cancelled=True.
+    def _resolve_failed_request_grace_floor(self, profiling_index: int | None) -> int:
+        """Resolve the grace floor owned by one concrete profiling phase."""
+        if profiling_index is None:
+            return self._failed_request_grace_floor
+        return self._failed_request_grace_floors.get(
+            profiling_index, self._failed_request_grace_floor
+        )
+
+    async def _maybe_trigger_failed_request_abort(
+        self,
+        phase: CreditPhase,
+        phase_index: int | None = None,
+        profiling_index: int | None = None,
+    ) -> None:
+        """Abort the run when a profiling phase's failure rate exceeds its threshold.
+
+        The ratio, the threshold and the grace floor are all scoped to the one
+        concrete phase instance the record belongs to: ``failed_request_threshold``
+        and ``concurrency`` are per-phase config fields, so aggregating across
+        every profiling phase would let a large healthy phase mask a later phase
+        that is failing every request (and vice versa).
+
+        No-op when ``--failed-request-threshold`` is unset for that phase, when
+        this method already fired once for this run, or when the phase's record
+        count has not yet crossed the grace floor (``max(concurrency, 10)``).
+        Otherwise sends PROFILE_CANCEL to the controller, whose relay fans it
+        out -- the existing cancel-path handlers in timing_manager,
+        server_metrics manager, and gpu_telemetry manager stop their work; this
+        manager's own _on_profile_cancel_command marks the phase cancelled and
+        finalizes results with cancelled=True.
         """
-        if self._failed_request_threshold is None:
+        threshold = self._resolve_failed_request_threshold(profiling_index)
+        if threshold is None:
             return
         if self._failed_request_abort_triggered:
             return
         if phase != CreditPhase.PROFILING:
             return
 
-        total = self._records_tracker.total_records_for_phase(phase)
-        if total < self._failed_request_grace_floor:
+        grace_floor = self._resolve_failed_request_grace_floor(profiling_index)
+        total = self._records_tracker.total_records_for_phase(phase, phase_index)
+        if total < grace_floor:
             return
 
-        error_records = self._records_tracker.error_records_for_phase(phase)
+        error_records = self._records_tracker.error_records_for_phase(
+            phase, phase_index
+        )
         rate = error_records / total if total > 0 else 0.0
-        if rate <= self._failed_request_threshold:
+        if rate <= threshold:
             return
 
         self._failed_request_abort_triggered = True
         self.warning(
             f"--failed-request-threshold exceeded: "
             f"{error_records}/{total} = {rate:.3f} > "
-            f"{self._failed_request_threshold:.3f} "
-            f"(grace floor {self._failed_request_grace_floor}). "
-            "Broadcasting ProfileCancelCommand to terminate the run."
+            f"{threshold:.3f} "
+            f"(grace floor {grace_floor}, phase_index {phase_index}). "
+            "Requesting PROFILE_CANCEL to terminate the run."
+        )
+        if not await self._request_profile_cancel(
+            ProfileCancelReason.FAILED_REQUEST_THRESHOLD,
+            f"{error_records}/{total} profiling requests failed "
+            f"({rate:.1%}), exceeding the --failed-request-threshold "
+            f"limit of {threshold:.1%}. Check inference server logs.",
+        ):
+            self._failed_request_abort_triggered = False
+            return
+
+    async def _request_profile_cancel(
+        self, reason: ProfileCancelReason, reason_detail: str
+    ) -> bool:
+        """End the run through the cancel path. True if the request went out.
+
+        Publishing a terminal result alone is not enough to stop a benchmark:
+        it fills only the ``profile`` result domain, and the controller keeps
+        waiting on the others (``server_metrics`` is on by default whenever the
+        endpoint exposes ``/metrics``, and its result only arrives once the
+        profiling phase completes). Cancelling finalizes every domain.
+
+        Both halves are required. The command tells the controller, and the
+        local handler must be run directly because the controller's relay
+        excludes the originator -- without it the phase is never marked
+        cancelled and the run waits on the profile domain forever. Ctrl+C does
+        not hit this, because that command originates elsewhere.
+        """
+        payload = orjson.dumps(
+            {
+                "origin_service_id": self.service_id,
+                "reason": reason,
+                "reason_detail": reason_detail,
+            }
         )
         try:
-            await self.publish(ProfileCancelCommand(service_id=self.service_id))
-        except Exception as exc:
-            self.warning(
-                f"Failed to publish ProfileCancelCommand for threshold abort: {exc!r}"
+            await self.send_command_to_controller(
+                CommandType.PROFILE_CANCEL, payload=payload
             )
-            self._failed_request_abort_triggered = False
+        except Exception as exc:
+            self.warning(f"Failed to request PROFILE_CANCEL for {reason}: {exc!r}")
+            return False
+
+        self._cancel_finalize_task = self.execute_async(
+            self._self_cancel_and_finalize(
+                Command(
+                    cid=uuid.uuid4().hex,
+                    cmd=CommandType.PROFILE_CANCEL,
+                    payload=payload,
+                )
+            )
+        )
+        return True
+
+    async def _self_cancel_and_finalize(self, command: Command) -> None:
+        """Run the local cancel handler with failure-safe result publishing.
+
+        This dispatch is fire-and-forget and the controller's join barrier only
+        closes on ``ProcessRecordsResultMessage``, so an exception escaping
+        result processing would hang the run forever. Convert it into a
+        published terminal failure exactly like the natural finalize path.
+        """
+        try:
+            await self._on_profile_cancel_command(command)
+        except Exception as e:
+            self.exception(
+                f"Failed-request abort finalization failed: {e!r}",
+            )
+            await self._publish_terminal_failure_result(
+                CreditPhase.PROFILING, cancelled=True, error=e
+            )
 
     def _maybe_hint_missing_cache_reporting(
         self, record_data: MetricRecordsData
@@ -757,7 +1244,11 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         envelope (``message.metadata`` / ``message.error``), never off sniffing a
         record type.
         """
-        if not await await_dataset_configured(self, self._dataset_configured_event):
+        if not await await_dataset_configured(
+            self,
+            self._dataset_configured_event,
+            getattr(self, "_dataset_config_catch_up", None),
+        ):
             return
         if self.is_trace_enabled:
             self.trace(f"Received records: {message}")
@@ -793,15 +1284,15 @@ class RecordsManager(PullClientMixin, BaseComponentService):
                 phase_index=message.metadata.phase_index,
             )
 
-        await self._maybe_trigger_failed_request_abort(phase)
+        await self._maybe_trigger_failed_request_abort(
+            phase,
+            phase_index=message.metadata.phase_index,
+            profiling_index=message.metadata.profiling_index,
+        )
 
         if (
             phase in self._complete_credit_phases
-            and (
-                phase != CreditPhase.PROFILING
-                or not self._has_multiple_profiling_phases()
-                or self._credits_complete_received
-            )
+            and self._can_finalize_phase(phase)
             and self._check_all_records_received(phase)
         ):
             await self._handle_all_records_received_once(phase)
@@ -819,11 +1310,7 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self._records_tracker.update_from_request(message.metadata, None)
         if (
             phase in self._complete_credit_phases
-            and (
-                phase != CreditPhase.PROFILING
-                or not self._has_multiple_profiling_phases()
-                or self._credits_complete_received
-            )
+            and self._can_finalize_phase(phase)
             and self._check_all_records_received(phase)
         ):
             await self._handle_all_records_received_once(phase)
@@ -831,27 +1318,76 @@ class RecordsManager(PullClientMixin, BaseComponentService):
     @on_pull_message(MessageType.TELEMETRY_RECORDS)
     async def _on_telemetry_records(self, message: TelemetryRecordsMessage) -> None:
         """Handle telemetry records message from Telemetry Manager."""
-        if message.valid:
-            for record in message.records:
-                for error in await self._dispatch_record(record):
-                    self._telemetry_state.error_counts[
-                        ErrorDetails.from_exception(error)
-                    ] += 1
-        elif message.error:
-            self._telemetry_state.error_counts[message.error] += 1
+        if message.collection_complete:
+            self._telemetry_final_sequence = message.sequence
+            self._update_telemetry_completion_event()
+            return
 
-    @on_pull_message(MessageType.SERVER_METRICS_RECORD)
-    async def _on_server_metrics_records(
-        self, message: ServerMetricsRecordMessage
-    ) -> None:
-        """Handle server metrics record message from Server Metrics Manager."""
-        if message.valid:
-            for error in await self._dispatch_record(message.record):
-                self._server_metrics_state.error_counts[
-                    ErrorDetails.from_exception(error)
-                ] += 1
-        elif message.error:
-            self._server_metrics_state.error_counts[message.error] += 1
+        try:
+            if message.valid:
+                for record in message.records:
+                    for error in await self._dispatch_record(record):
+                        self._telemetry_state.error_counts[
+                            ErrorDetails.from_exception(error)
+                        ] += 1
+            elif message.error:
+                self._telemetry_state.error_counts[message.error] += 1
+        finally:
+            if message.sequence > 0:
+                self._mark_telemetry_sequence_processed(message.sequence)
+
+    def _mark_telemetry_sequence_processed(self, sequence: int) -> None:
+        """Advance the contiguous processed sequence across concurrent handlers."""
+        if sequence <= self._telemetry_processed_high_water:
+            return
+        self._telemetry_processed_out_of_order.add(sequence)
+        next_sequence = self._telemetry_processed_high_water + 1
+        while next_sequence in self._telemetry_processed_out_of_order:
+            self._telemetry_processed_out_of_order.remove(next_sequence)
+            self._telemetry_processed_high_water = next_sequence
+            next_sequence += 1
+        self._update_telemetry_completion_event()
+
+    def _update_telemetry_completion_event(self) -> None:
+        """Release the drain barrier only after its full sequence is processed."""
+        if not self._telemetry_completion_expected:
+            self._telemetry_completion_event.set()
+            return
+        final_sequence = self._telemetry_final_sequence
+        if (
+            final_sequence is not None
+            and self._telemetry_processed_high_water >= final_sequence
+        ):
+            self._telemetry_completion_event.set()
+        else:
+            self._telemetry_completion_event.clear()
+
+    async def _await_telemetry_ingest_complete(self) -> list[ErrorDetails]:
+        """Wait for the telemetry PUSH/PULL path to reach its terminal marker."""
+        if not self._telemetry_completion_expected:
+            return []
+        try:
+            await asyncio.wait_for(
+                self._telemetry_completion_event.wait(),
+                timeout=Environment.SERVICE.COMMAND_RESPONSE_TIMEOUT,
+            )
+        except TimeoutError:
+            error = ErrorDetails.from_exception(
+                TimeoutError(
+                    "GPU telemetry drain did not complete before result "
+                    "finalization: producer ended at sequence "
+                    f"{self._telemetry_final_sequence}, records manager processed "
+                    f"through {self._telemetry_processed_high_water}"
+                ),
+                stage="gpu_telemetry_drain",
+                # Telemetry is peripheral to the inference results: a dead GPU
+                # telemetry container must be reported, but must never suppress
+                # the export of an otherwise valid record set.
+                **{ERROR_FATAL_DETAIL_KEY: False},
+            )
+            self.warning(f"Non-fatal: {error.message}")
+            return [error]
+        return []
 
     @on_pull_message(MessageType.NETWORK_LATENCY_RECORD)
     async def _on_network_latency_records(
@@ -869,12 +1405,16 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             self._network_latency_state.error_counts[message.error] += 1
 
     async def _handle_all_records_received_once(self, phase: CreditPhase) -> None:
-        """Idempotently trigger all-records finalization for one phase kind."""
+        """Publish terminal progress and finalize one phase kind once."""
         handled = getattr(self, "_all_records_received_phases", set())
         if phase in handled:
             return
         handled.add(phase)
         self._all_records_received_phases = handled
+
+        overall_worker_stats = self._records_tracker.create_overall_worker_stats()
+        for stats in self._records_tracker.create_progress_stats_for_phase(phase):
+            await self._publish_processing_stats(stats, overall_worker_stats)
         await self._handle_all_records_received(phase)
 
     async def _handle_all_records_received(self, phase: CreditPhase) -> None:
@@ -906,6 +1446,74 @@ class RecordsManager(PullClientMixin, BaseComponentService):
     async def _finalize_and_process_results(
         self, phase: CreditPhase, cancelled: bool
     ) -> None:
+        """Finalize and process results, converting any failure into a result.
+
+        This runs as a fire-and-forget task whose exception nobody retrieves,
+        and the controller's join barrier only closes on
+        ``ProcessRecordsResultMessage``. An escaping exception therefore hangs
+        the run forever with no output at all, so every failure has to come back
+        out as a published terminal failure result instead.
+        """
+        try:
+            await self._finalize_and_process_results_impl(phase, cancelled)
+        except Exception as e:
+            self.exception(
+                f"Result finalization failed for phase {phase} "
+                f"(cancelled={cancelled}): {e!r}"
+            )
+            await self._publish_terminal_failure_result(phase, cancelled, e)
+
+    async def _publish_terminal_failure_result(
+        self,
+        phase: CreditPhase,
+        cancelled: bool,
+        error: BaseException,
+    ) -> ProcessRecordsResult:
+        """Publish an explicitly-failed, empty result so the run can terminate.
+
+        Fail-closed is preserved: no metric records are emitted, ``is_complete``
+        is False and the error is flagged fatal, so nothing downstream can read
+        this as a successful benchmark. The only thing that changes is that the
+        failure is *reported* rather than swallowed by an unobserved task.
+        """
+        error_details = ErrorDetails.from_exception(
+            error,
+            stage="result_finalization",
+            **{ERROR_FATAL_DETAIL_KEY: True},
+        )
+        now = time.time_ns()
+        result = ProcessRecordsResult(
+            results=ProfileResults(
+                records=None,
+                completed=0,
+                start_ns=now,
+                end_ns=now,
+                was_cancelled=cancelled,
+                is_complete=False,
+                incomplete_reason=(
+                    f"Result finalization failed: {error_details.message}"
+                ),
+            ),
+            errors=[error_details],
+        )
+        async with self._process_results_lock:
+            already_published = self._processed_results.get(phase)
+            if already_published is not None:
+                # A real result went out before the failure; do not overwrite it.
+                return already_published
+            self._processed_results[phase] = result
+
+        await self.publish(
+            ProcessRecordsResultMessage(
+                service_id=self.service_id,
+                results=result,
+            )
+        )
+        return result
+
+    async def _finalize_and_process_results_impl(
+        self, phase: CreditPhase, cancelled: bool
+    ) -> None:
         """Finalize server metrics collection and process results.
 
         This runs as a background task to avoid blocking the message pump.
@@ -927,35 +1535,84 @@ class RecordsManager(PullClientMixin, BaseComponentService):
 
         # Trigger final server metrics scrape and wait for completion
         # This ensures final metrics are pushed before we export results
-        response = await self.send_command_and_wait_for_response(
-            ProfileCompleteCommand(service_id=self.service_id), timeout=10.0
-        )
-
-        if isinstance(response, ErrorDetails):
-            self.warning(f"Server metrics final scrape timed out or failed: {response}")
-        else:
-            self.debug("Server metrics final scrape completed")
-
-        self.debug("Waiting for server metrics flush period...")
-        # Wait for server metrics flush period to allow final metrics to be collected
-        # This ensures metrics that are still being processed by the server are captured
-        flush_period = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
-        phase_stats = self._records_tracker.create_aggregate_stats_for_phase(
+        profile_stats = self._records_tracker.create_aggregate_stats_for_phase(
             CreditPhase.PROFILING
         )
-        flush_end_ns = (phase_stats.requests_end_ns or time.time_ns()) + (
-            (flush_period or 0) * NANOS_PER_SECOND
+        warmup_stats = self._records_tracker.create_aggregate_stats_for_phase(
+            CreditPhase.WARMUP
         )
-        sleep_dur_sec = (flush_end_ns - time.time_ns()) / NANOS_PER_SECOND
-        if sleep_dur_sec > 0:
-            self.info(
-                f"Waiting {sleep_dur_sec:.1f}s for server metrics flush period..."
+        # The ROUTER is the only path between two non-controller services, so
+        # the controller re-fans this at the telemetry / server-metrics /
+        # network-latency / record-processor services on our behalf. A timeout
+        # must NOT abort this method: skipping _process_results would skip the
+        # ProcessRecordsResultMessage the controller needs to export results.
+        try:
+            response = await self.send_command_to_controller(
+                CommandType.PROFILE_COMPLETE,
+                payload=orjson.dumps(
+                    {
+                        "start_ns": profile_stats.start_ns,
+                        "end_ns": profile_stats.requests_end_ns,
+                        "warmup_start_ns": warmup_stats.start_ns,
+                        "warmup_end_ns": warmup_stats.requests_end_ns,
+                    }
+                ),
+                timeout=Environment.SERVER_METRICS.PROFILE_COMPLETE_RELAY_TIMEOUT,
             )
-            await asyncio.sleep(sleep_dur_sec)
+        except TimeoutError:
+            self.warning(
+                "Server metrics final scrape timed out after "
+                f"{Environment.SERVER_METRICS.PROFILE_COMPLETE_RELAY_TIMEOUT}s; "
+                "continuing with results processing"
+            )
+        else:
+            if isinstance(response, CommandErr):
+                self.warning(f"Server metrics final scrape failed: {response.error}")
+            elif isinstance(response, CommandUnhandled):
+                self.warning(
+                    "Server metrics final scrape was unhandled: the controller "
+                    f"has no {CommandType.PROFILE_COMPLETE} handler"
+                )
+            elif isinstance(response, CommandAck | CommandOk):
+                self.debug("Server metrics final scrape completed")
+            else:
+                self.warning(
+                    "Server metrics final scrape returned an unexpected "
+                    f"response: {response!r}"
+                )
 
-        self.debug("Server metrics flush period complete, processing now...")
+        self.debug("Server metrics completion command returned, processing now...")
         await self._process_results(phase=phase, cancelled=cancelled)
         self.info("_finalize_and_process_results completed")
+
+    async def _finalize_record_processor_artifacts(self) -> None:
+        """Wait for the controller's exact record-processor durability barrier."""
+        try:
+            response = await self.send_command_to_controller(
+                CommandType.FINALIZE_ARTIFACTS,
+                payload=orjson.dumps({"request_ns": time.time_ns()}),
+                timeout=(
+                    Environment.WORKER.RAW_RECORD_UPLOAD_TIMEOUT
+                    + Environment.SERVICE.COMMAND_RESPONSE_TIMEOUT
+                ),
+            )
+        except TimeoutError as e:
+            raise RuntimeError(
+                f"Record-processor artifact finalization timed out: {e!r}"
+            ) from e
+        if (
+            isinstance(response, CommandAck)
+            and response.cmd == CommandType.FINALIZE_ARTIFACTS
+        ):
+            self.debug("Record-processor artifacts finalized")
+            return
+        if isinstance(response, CommandErr):
+            raise RuntimeError(
+                f"Record-processor artifact finalization failed: {response.error}"
+            )
+        raise RuntimeError(
+            f"Unexpected record-processor artifact finalization response: {response!r}"
+        )
 
     @on_message(MessageType.DATASET_CONFIGURED_NOTIFICATION)
     async def _on_dataset_configured(
@@ -973,6 +1630,8 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         """Handle a credit phase start message in order to track the total number of expected requests."""
         self._records_tracker.update_phase_info(phase_start_msg.stats)
         await self._dispatch_record(phase_start_msg.stats, warn_if_unrouted=False)
+        if phase_start_msg.config.phase == CreditPhase.PROFILING:
+            self._profiling_started = True
         self.info(f"Credit phase start: {phase_start_msg.config.phase}")
 
     @on_message(MessageType.CREDIT_PHASE_PROGRESS)
@@ -980,8 +1639,24 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self, message: CreditPhaseProgressMessage
     ) -> None:
         """Handle a credit phase progress message to track and stream live timing snapshots."""
+        self._remember_profiling_credit_stats(message.stats)
         self._records_tracker.update_phase_info(message.stats)
         await self._dispatch_record(message.stats, warn_if_unrouted=False)
+
+    @on_message(MessageType.WORKER_HEALTH)
+    async def _on_worker_health_for_stall(self, message: WorkerHealthMessage) -> None:
+        """Track the worker's streamed-chunk count for the progress-stall watchdog."""
+        self._worker_stream_chunks[message.service_id] = (
+            message.task_stats.stream_chunks_received
+        )
+
+    @on_message(MessageType.WORKER_GROUP_STATS)
+    async def _on_worker_group_stats_for_stall(
+        self, message: WorkerGroupStatsMessage
+    ) -> None:
+        """Track per-worker streamed-chunk counts relayed by a WorkerGroupManager."""
+        for worker_id, task_stats in message.worker_task_stats.items():
+            self._worker_stream_chunks[worker_id] = task_stats.stream_chunks_received
 
     @on_message(MessageType.CREDIT_PHASE_SENDING_COMPLETE)
     async def _on_credit_phase_sending_complete(
@@ -992,6 +1667,7 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             self.info(
                 f"Sent {message.stats.final_requests_sent:,} requests. Waiting for all to complete..."
             )
+        self._remember_profiling_credit_stats(message.stats)
         self._records_tracker.update_phase_info(message.stats)
         await self._dispatch_record(message.stats, warn_if_unrouted=False)
 
@@ -1000,20 +1676,22 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self, message: CreditPhaseCompleteMessage
     ) -> None:
         """Handle a credit phase complete message in order to track the end time, and check if all records have been received."""
+        self._remember_profiling_credit_stats(message.stats)
         self._records_tracker.update_phase_info(message.stats)
         await self._dispatch_record(message.stats, warn_if_unrouted=False)
         self._complete_credit_phases.add(message.stats.phase)
         # Capture per-phase BranchStats for any phase that publishes them.
         if message.branch_stats is not None:
-            self._phase_branch_stats[message.stats.phase] = message.branch_stats
+            self._phase_branch_stats[
+                (message.stats.phase, message.stats.phase_index)
+            ] = message.branch_stats
         if message.stats.phase == CreditPhase.PROFILING:
-            # Capture the BranchStats snapshot so it flows into
-            # ProfileResults when the records pipeline finalizes.
-            # Non-DAG runs publish None and leave this unset.
             if message.branch_stats is not None:
-                self._latest_branch_stats = message.branch_stats
+                self._latest_branch_stats = self._aggregate_branch_stats(
+                    CreditPhase.PROFILING
+                )
             phase_stats = self._records_tracker.create_stats_for_phase(
-                message.stats.phase
+                message.stats.phase, message.stats.phase_index
             )
             self.info(
                 lambda: (
@@ -1033,21 +1711,40 @@ class RecordsManager(PullClientMixin, BaseComponentService):
 
         # This check is to prevent a race condition where the records manager processes
         # all records before the timing manager has sent the final completed count.
-        if (
-            message.stats.phase != CreditPhase.PROFILING
-            or not self._has_multiple_profiling_phases()
-            or self._credits_complete_received
+        if self._can_finalize_phase(
+            message.stats.phase
         ) and self._check_all_records_received(message.stats.phase):
             await self._handle_all_records_received_once(message.stats.phase)
 
-    def _snapshot_branch_stats(self, phase: CreditPhase) -> BranchStats | None:
-        """Return the orchestrator-published BranchStats for ``phase``.
+    def _snapshot_branch_stats(
+        self, phase: CreditPhase, phase_index: int | None = None
+    ) -> BranchStats | None:
+        """Return BranchStats for one concrete phase instance.
 
         Returns ``None`` for non-DAG runs or for phases where the
         TimingManager never published sub-agent counters on
         ``CreditPhaseCompleteMessage``.
         """
-        return self._phase_branch_stats.get(phase)
+        return getattr(self, "_phase_branch_stats", {}).get((phase, phase_index))
+
+    def _aggregate_branch_stats(self, phase: CreditPhase) -> BranchStats | None:
+        """Sum branch counters across all concrete instances of one phase kind."""
+        snapshots = [
+            stats
+            for (stats_phase, _), stats in getattr(
+                self, "_phase_branch_stats", {}
+            ).items()
+            if stats_phase == phase
+        ]
+        if not snapshots:
+            return None
+        if len(snapshots) == 1:
+            return snapshots[0]
+        totals = {
+            key: sum(snapshot.stats_dict()[key] for snapshot in snapshots)
+            for key in snapshots[0].stats_dict()
+        }
+        return BranchStats.model_validate(totals)
 
     @on_message(MessageType.CREDITS_COMPLETE)
     async def _on_credits_complete(self, message: CreditsCompleteMessage) -> None:
@@ -1069,13 +1766,15 @@ class RecordsManager(PullClientMixin, BaseComponentService):
     )
     async def _report_records_task(self) -> None:
         """Report the records processing stats."""
-        active_phase_stats = self._records_tracker.create_stats_for_phase(
+        phase_stats = self._records_tracker.create_progress_stats_for_phase(
             CreditPhase.PROFILING
         )
-        if active_phase_stats.total_records == 0:
+        reportable_stats = [stats for stats in phase_stats if stats.total_records > 0]
+        if not reportable_stats:
             return  # TODO: What about worker stats?
         overall_worker_stats = self._records_tracker.create_overall_worker_stats()
-        await self._publish_processing_stats(active_phase_stats, overall_worker_stats)
+        for stats in reportable_stats:
+            await self._publish_processing_stats(stats, overall_worker_stats)
 
     async def _publish_processing_stats(
         self,
@@ -1091,19 +1790,9 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         )
         await self.publish(message)
 
-    @on_command(CommandType.PROCESS_RECORDS)
-    async def _on_process_records_command(
-        self, message: ProcessRecordsCommand
-    ) -> ProcessRecordsResult:
-        """Handle the process records command by forwarding it to all of the results processors, and returning the results."""
-        self.debug(lambda: f"Received process records command: {message}")
-        return await self._process_results(
-            phase=CreditPhase.PROFILING, cancelled=message.cancelled
-        )
-
     @on_command(CommandType.PROFILE_CANCEL)
     async def _on_profile_cancel_command(
-        self, message: ProfileCancelCommand
+        self, message: Command
     ) -> ProcessRecordsResult:
         """Handle the profile cancel command by processing current results.
 
@@ -1142,6 +1831,13 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         subscribers at the per-UI default cadence (the value
         ``realtime_metrics_interval`` returns when unset), so a
         ``--ui dashboard --stats-interval 0`` run still drives the live panel.
+
+        The publish gate below also opens for ``--ui-type none`` runs that
+        still have a live dashboard consumer: a local API server
+        (``--api-port``) or a Kubernetes-managed run, both of which serve the
+        web dashboard over the same WebSocket even though no terminal UI is
+        attached. Otherwise a headless ``--api-port`` run would silently show
+        "waiting for data" in the Real-Time Metrics panel forever.
         """
         configured_interval = self.run.cfg.runtime.realtime_metrics_interval(
             self.run.cfg.ui_type
@@ -1157,10 +1853,7 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         while not self.stop_requested:
             await asyncio.sleep(interval)
 
-            if (
-                self.run.cfg.ui_type != UIType.DASHBOARD
-                and not Environment.UI.REALTIME_METRICS_ENABLED
-            ):
+            if not self._realtime_metrics_publish_enabled():
                 continue
 
             phase_stats = self._records_tracker.create_stats_for_phase(
@@ -1206,9 +1899,7 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         )
 
     @on_command(CommandType.START_REALTIME_TELEMETRY)
-    async def _on_start_realtime_telemetry_command(
-        self, message: StartRealtimeTelemetryCommand
-    ) -> None:
+    async def _on_start_realtime_telemetry_command(self, message: Command) -> None:
         """Handle command to start the realtime telemetry background task.
 
         This is called when the user dynamically enables the telemetry dashboard
@@ -1223,9 +1914,7 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             )
 
     @on_command(CommandType.REALTIME_METRICS)
-    async def _on_realtime_metrics_command(
-        self, message: RealtimeMetricsCommand
-    ) -> None:
+    async def _on_realtime_metrics_command(self, message: Command) -> None:
         """Handle a real-time metrics command."""
         await self._report_realtime_metrics()
 
@@ -1233,20 +1922,14 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self, start_ns: int | None = None
     ) -> dict[str, float]:
         """Return the current live server metrics snapshot, if available."""
-        server_snapshot: dict[str, float] = {}
-        if self._server_metrics_accumulator is None:
-            return server_snapshot
-        try:
-            snapshot_fn = getattr(
-                self._server_metrics_accumulator,
-                "realtime_snapshot",
-                None,
-            )
-            if callable(snapshot_fn):
-                server_snapshot = snapshot_fn(start_ns=start_ns) or {}
-        except Exception as exc:  # noqa: BLE001
-            self.debug(lambda exc=exc: f"server_snapshot failed: {exc!r}")
-        return server_snapshot
+        return dict(getattr(self, "_latest_realtime_server_snapshot", {}))
+
+    @on_message(MessageType.REALTIME_SERVER_METRICS)
+    async def _on_realtime_server_metrics(
+        self, message: RealtimeServerMetricsMessage
+    ) -> None:
+        """Cache the compact manager summary without accepting raw samples."""
+        self._latest_realtime_server_snapshot = dict(message.snapshot)
 
     async def _report_realtime_metrics(
         self,
@@ -1436,9 +2119,9 @@ class RecordsManager(PullClientMixin, BaseComponentService):
     ]:
         """Summarize the metric_records accumulators (the byte-exact engine).
 
-        Telemetry / server-metrics accumulators are summarized separately via
-        the dedicated ``_publish_telemetry_results`` / ``_publish_server_metrics_results``
-        side-channels so they are not double-processed here.
+        Telemetry accumulators are summarized through ``_publish_telemetry_results``.
+        The dedicated ServerMetricsManager owns server-metric accumulation and export,
+        so neither domain is double-processed here.
 
         Also returns a populated ``SummaryContext`` — every loaded accumulator
         instance plus the metric_records summaries keyed by ``AccumulatorType`` —
@@ -1597,9 +2280,6 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         ]
         cfg = getattr(getattr(self, "run", None), "cfg", None)
         telemetry_errors = self._phase_error_counts(self._telemetry_state.error_counts)
-        server_metrics_errors = self._phase_error_counts(
-            self._server_metrics_state.error_counts
-        )
 
         phase_results: list[PhaseProfileResults] = []
         for stats in concrete_phase_stats:
@@ -1614,14 +2294,6 @@ class RecordsManager(PullClientMixin, BaseComponentService):
                 telemetry_errors,
                 bool(getattr(cfg, "gpu_telemetry_disabled", False)),
             )
-            (
-                server_metrics_results,
-                server_metrics_warnings,
-            ) = await self._phase_server_metrics_results(
-                stats,
-                server_metrics_errors,
-                bool(getattr(cfg, "server_metrics_disabled", False)),
-            )
             phase_results.append(
                 self._create_phase_profile_result(
                     stats=stats,
@@ -1629,9 +2301,9 @@ class RecordsManager(PullClientMixin, BaseComponentService):
                     records_results=records_results,
                     error_results=error_results,
                     telemetry_results=telemetry_results,
-                    server_metrics_results=server_metrics_results,
+                    server_metrics_results=None,
                     telemetry_warnings=telemetry_warnings,
-                    server_metrics_warnings=server_metrics_warnings,
+                    server_metrics_warnings=[],
                 )
             )
         return phase_results or None
@@ -1700,6 +2372,126 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             )
         return records_results, error_results
 
+    def _validate_profile_metric_duration_coverage(
+        self,
+        phase: CreditPhase,
+        cancelled: bool,
+    ) -> tuple[list[ProfileMetricDurationCoverage], list[ErrorDetails]]:
+        """Apply a scenario's post-run latency-signal coverage requirement."""
+        if phase != CreditPhase.PROFILING or cancelled:
+            return [], []
+
+        scenario_name = self.run.cfg.scenario
+        if scenario_name is None:
+            return [], []
+        # Scenario resolution validates the name before services start.
+        scenario_spec = get_scenario(scenario_name)
+        required_ratio = scenario_spec.minimum_profile_metric_coverage_ratio
+        if required_ratio is None:
+            return [], []
+
+        accumulator = self._accumulators.get(AccumulatorType.METRIC_RESULTS)
+        calculate = getattr(accumulator, "profile_metric_duration_coverage", None)
+        if not callable(calculate):
+            error = ErrorDetails(
+                type=_PROFILE_METRIC_COVERAGE_VALIDATION_ERROR,
+                message=(
+                    "Profiling metric coverage could not be validated because the "
+                    "metrics accumulator does not expose coverage timestamps."
+                ),
+            )
+            return [], [error]
+
+        phase_configs = self.run.cfg.get_profiling_phases()
+        concrete_stats = self._iter_concrete_phase_stats(CreditPhase.PROFILING)
+        aggregate_stats = RecordsManager._create_result_stats_for_phase(
+            self, CreditPhase.PROFILING
+        )
+        coverage_results: list[ProfileMetricDurationCoverage] = []
+        fatal_errors: list[ErrorDetails] = []
+
+        for profiling_index, phase_config in enumerate(phase_configs):
+            if phase_config.duration is None:
+                continue
+            if phase_config.duration < scenario_spec.min_benchmark_duration_seconds:
+                self.info(
+                    "Skipping profiling metric coverage validation for "
+                    f"{phase_config.name!r}: configured duration "
+                    f"{float(phase_config.duration):.1f}s is below scenario minimum "
+                    f"{scenario_spec.min_benchmark_duration_seconds}s."
+                )
+                continue
+            stats = next(
+                (
+                    item
+                    for item in concrete_stats
+                    if item.phase_name == phase_config.name
+                    or item.profiling_index == profiling_index
+                ),
+                aggregate_stats if len(phase_configs) == 1 else None,
+            )
+            if stats is None or stats.start_ns is None:
+                fatal_errors.append(
+                    ErrorDetails(
+                        type=_PROFILE_METRIC_COVERAGE_VALIDATION_ERROR,
+                        message=(
+                            "Profiling metric coverage could not be validated for "
+                            f"phase {phase_config.name!r} because its start time is "
+                            "unavailable."
+                        ),
+                    )
+                )
+                continue
+
+            ctx = ExportContext(
+                start_ns=stats.start_ns,
+                end_ns=stats.requests_end_ns,
+                phase=CreditPhase.PROFILING,
+                phase_index=stats.phase_index,
+                phase_name=phase_config.name,
+                phase_kind="profiling",
+                is_phase_scoped=True,
+                cancelled=False,
+            )
+            coverage = calculate(
+                ctx,
+                phase_name=phase_config.name,
+                expected_duration_seconds=float(phase_config.duration),
+                required_ratio=required_ratio,
+            )
+            coverage_results.append(coverage)
+            if coverage.passed:
+                self.info(
+                    "Profiling metric coverage passed for "
+                    f"{phase_config.name!r}: TTFT={coverage.ttft_ratio:.1%}, "
+                    "inter-token latency="
+                    f"{coverage.inter_token_latency_ratio:.1%} "
+                    f"(required={required_ratio:.1%})."
+                )
+                continue
+
+            allowed_tail_seconds = float(phase_config.duration) * (1.0 - required_ratio)
+            message = (
+                f"Profiling metric coverage below the required {required_ratio:.1%} "
+                f"for phase {phase_config.name!r}: TTFT={coverage.ttft_ratio:.1%}, "
+                "inter-token latency="
+                f"{coverage.inter_token_latency_ratio:.1%} over the configured "
+                f"{float(phase_config.duration):.1f}s duration. Neither latency "
+                f"signal extended into the final {allowed_tail_seconds:.1f}s before "
+                "the nominal profiling end; check inference server logs for a stalled "
+                "or unavailable server."
+            )
+            self.error(message)
+            fatal_errors.append(
+                ErrorDetails(
+                    type=_PROFILE_METRIC_COVERAGE_ERROR,
+                    message=message,
+                    details=coverage.model_dump(mode="json"),
+                )
+            )
+
+        return coverage_results, fatal_errors
+
     async def _phase_telemetry_results(
         self,
         stats: PhaseRecordsStats,
@@ -1718,25 +2510,16 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             return None, []
         return results, []
 
-    async def _phase_server_metrics_results(
-        self,
-        stats: PhaseRecordsStats,
-        server_metrics_errors: list[ErrorDetailsCount],
-        disabled: bool,
-    ) -> tuple[Any | None, list[str]]:
-        if self._server_metrics_accumulator is None or disabled:
-            return None, []
-        try:
-            results = await self._server_metrics_accumulator.export_results(
-                self._phase_baseline_export_context(stats, server_metrics_errors)
-            )
-        except Exception as e:  # noqa: BLE001 - phase artifact remains best-effort
-            return None, [
-                f"Server metrics phase export failed: {type(e).__name__}: {e}"
-            ]
-        if results is None or not getattr(results, "endpoint_summaries", None):
-            return None, []
-        return results, []
+    def _truncation_early_end_counts(self, stats: PhaseRecordsStats) -> dict[str, int]:
+        """Early-end counts for ProfileResults, omitted when the option is off."""
+        if not end_conversation_on_truncation_enabled(
+            self.run.cfg.get_default_dataset()
+        ):
+            return {}
+        return {
+            "conversations_ended_on_truncation": stats.sessions_ended_on_truncation,
+            "turns_skipped_on_truncation": stats.turns_skipped_on_truncation,
+        }
 
     def _create_phase_profile_result(
         self,
@@ -1770,6 +2553,7 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             server_metrics_results=server_metrics_results,
             telemetry_warnings=telemetry_warnings,
             server_metrics_warnings=server_metrics_warnings,
+            branch_stats=self._snapshot_branch_stats(stats.phase, stats.phase_index),
         )
 
     def _has_records_for_phase(self, phase: CreditPhase) -> bool:
@@ -1816,24 +2600,45 @@ class RecordsManager(PullClientMixin, BaseComponentService):
 
         return records_results or None
 
-    async def _finalize_stream_exporters(self) -> None:
-        """Flush all stream exporters concurrently; log per-exporter errors.
+    async def _finalize_stream_exporters(self) -> list[ErrorDetails]:
+        """Flush all stream exporters and return every finalization failure.
 
         Without this flush the publish below races partial files — the
         controller could write the readiness marker while the JSONL/CSV files
-        were still mid-flush.
+        were still mid-flush. Returning failures in ``ProcessRecordsResult``
+        lets the controller make the artifact transaction fail closed.
         """
         if not self._stream_exporters:
-            return
+            return []
         results = await asyncio.gather(
             *[exporter.finalize() for exporter in self._stream_exporters.values()],
             return_exceptions=True,
         )
-        for (exp_type, _), result in zip(
+        errors: list[ErrorDetails] = []
+        for (exp_type, exporter), result in zip(
             self._stream_exporters.items(), results, strict=True
         ):
             if isinstance(result, BaseException):
                 self.error(f"Stream exporter {exp_type} finalize failed: {result!r}")
+                errors.append(
+                    ErrorDetails.from_exception(
+                        result,
+                        stage="stream_export_finalize",
+                        exporter=str(exp_type),
+                        # A half-written stream artifact makes the whole export
+                        # set untrustworthy, so this is fatal rather than the
+                        # advisory diagnostics other stages emit. Best-effort
+                        # exporters (streaming telemetry) are the exception: a
+                        # dead collector must not withhold an otherwise complete
+                        # artifact set, matching the dispatch-path policy.
+                        **{
+                            ERROR_FATAL_DETAIL_KEY: not getattr(
+                                exporter, "is_best_effort", False
+                            )
+                        },
+                    )
+                )
+        return errors
 
     async def _publish_all_results(
         self,
@@ -1914,8 +2719,8 @@ class RecordsManager(PullClientMixin, BaseComponentService):
     ) -> ProcessRecordsResult:
         """Process the accumulated records into final benchmark results.
 
-        Single-flight: the natural finalize task and the PROCESS_RECORDS /
-        PROFILE_CANCEL commands can race. The lock serializes them and the
+        Single-flight: the natural finalize task and the PROFILE_CANCEL command
+        can race. The lock serializes them and the
         per-phase cache makes every call after the first return the same result
         instead of re-publishing and re-finalizing the stream exporters.
         """
@@ -1940,6 +2745,24 @@ class RecordsManager(PullClientMixin, BaseComponentService):
         self.debug(lambda: f"Processing records (cancelled: {cancelled})")
         self.info("Processing records results...")
 
+        artifact_finalize_errors: list[ErrorDetails] = []
+        try:
+            await self._finalize_record_processor_artifacts()
+        except Exception as e:
+            if self._is_kubernetes_run():
+                raise
+            error = ErrorDetails.from_exception(
+                e,
+                stage="record_processor_artifact_finalize",
+                **{ERROR_FATAL_DETAIL_KEY: False},
+            )
+            self.error(
+                "Non-fatal record-processor artifact finalization failure: "
+                f"{error.message}"
+            )
+            artifact_finalize_errors.append(error)
+        telemetry_drain_errors = await self._await_telemetry_ingest_complete()
+
         # Deliver the run-level mean network RTT before summarize() so
         # network_adjusted_* metrics can be injected.
         self._deliver_network_rtt_to_accumulators()
@@ -1950,33 +2773,43 @@ class RecordsManager(PullClientMixin, BaseComponentService):
             error_results,
             summary_ctx,
         ) = await self._summarize_metric_record_accumulators(phase, cancelled)
+        error_results.extend(artifact_finalize_errors)
+        error_results.extend(telemetry_drain_errors)
 
         warmup_records_results = await self._summarize_warmup_metric_records()
 
-        await self._finalize_stream_exporters()
+        error_results.extend(await self._finalize_stream_exporters())
 
         phase_stats = RecordsManager._create_result_stats_for_phase(self, phase)
         phase_records = await RecordsManager._build_phase_profile_results(
             self, phase, cancelled
         )
-        # Snapshot count BEFORE extending with derived aggregates (efficiency,
-        # analyzers) — `completed` reports request-derived records only.
-        records_completed = len(records_results)
+        metric_duration_coverage, fatal_errors = (
+            self._validate_profile_metric_duration_coverage(phase, cancelled)
+        )
 
         # Cross-accumulator analyzer plugins (e.g. energy efficiency) run after
         # all accumulators have summarized, reading peers via the SummaryContext.
         records_results.extend(await self._run_analyzers(summary_ctx))
+
+        # Set by the stall watchdog when it forced finalization on a run that
+        # never received all of its records.
+        incomplete_reason = self._incomplete_reason
+        if cancelled and incomplete_reason is None:
+            incomplete_reason = "Run cancelled before all records were processed."
 
         result = ProcessRecordsResult(
             results=ProfileResults(
                 records=records_results,
                 warmup_records=warmup_records_results,
                 timeslices=timeslices or None,
-                completed=records_completed,
+                completed=phase_stats.total_records,
                 start_ns=phase_stats.start_ns or time.time_ns(),
                 end_ns=phase_stats.requests_end_ns or time.time_ns(),
                 error_summary=self._error_tracker.get_error_summary_for_phase(phase),
                 was_cancelled=cancelled,
+                is_complete=incomplete_reason is None,
+                incomplete_reason=incomplete_reason,
                 successful_request_count=phase_stats.success_records,
                 error_request_count=phase_stats.error_records,
                 branch_stats=self._latest_branch_stats
@@ -1985,12 +2818,18 @@ class RecordsManager(PullClientMixin, BaseComponentService):
                 context_overflow_count=self._skipped_context_overflow_counts_by_phase.get(
                     phase, 0
                 ),
+                **self._truncation_early_end_counts(phase_stats),
+                metric_duration_coverage=metric_duration_coverage,
+                runtime_submission_invalid_reasons=_profile_metric_coverage_reasons(
+                    fatal_errors
+                ),
                 phase_records=phase_records,
                 pooled_spec_decode_acceptance_histogram=_pooled_spec_decode_histogram(
                     summary_ctx
                 ),
             ),
             errors=error_results,
+            fatal_errors=fatal_errors,
         )
         self.debug(lambda: f"Process records result: {result}")
         self.debug("Publishing ProcessRecordsResultMessage...")
@@ -2011,16 +2850,6 @@ class RecordsManager(PullClientMixin, BaseComponentService):
                 self.debug("_publish_telemetry_results completed")
             except Exception as e:
                 self.exception(f"Failed to publish telemetry results: {e!r}")
-
-        if self.run.cfg.server_metrics_disabled:
-            self.debug("Server metrics collection is disabled, skipping publish")
-        else:
-            try:
-                self.debug("Starting _publish_server_metrics_results...")
-                await self._publish_server_metrics_results()
-                self.debug("_publish_server_metrics_results completed")
-            except Exception as e:
-                self.exception(f"Failed to publish server metrics results: {e!r}")
 
         accuracy_enabled = (
             self.run.cfg.accuracy is not None and self.run.cfg.accuracy.enabled
@@ -2142,81 +2971,6 @@ class RecordsManager(PullClientMixin, BaseComponentService):
                 "Failed to publish ProcessAccuracyResultMessage; the controller's "
                 f"accuracy shutdown gate may not release: {e!r}"
             )
-
-    async def _process_server_metrics_results(self) -> ProcessServerMetricsResult:
-        """Process server metrics results by exporting the accumulated server metrics data.
-
-        Returns:
-            ProcessServerMetricsResult: Contains ServerMetricsResults with server metrics data hierarchy and any errors encountered
-        """
-        self.debug("Processing server metrics results...")
-
-        error_summary = [
-            ErrorDetailsCount(error_details=error_details, count=count)
-            for error_details, count in self._server_metrics_state.error_counts.items()
-        ]
-
-        if not self._server_metrics_accumulator:
-            return ProcessServerMetricsResult(
-                results=None,
-                error_summary=error_summary,
-            )
-
-        # Get timing from profiling phase stats (warmup is automatically excluded)
-        # TimeFilter will be constructed per-endpoint in accumulator with per-endpoint end times
-        phase_stats = RecordsManager._create_result_stats_for_phase(
-            self, CreditPhase.PROFILING
-        )
-        profiling_start_ns = phase_stats.start_ns or time.time_ns()
-        profiling_end_ns = phase_stats.requests_end_ns or time.time_ns()
-        warmup_phase_stats = RecordsManager._create_result_stats_for_phase(
-            self, CreditPhase.WARMUP
-        )
-
-        server_metrics_export_data = (
-            await self._server_metrics_accumulator.export_results(
-                ExportContext(
-                    start_ns=profiling_start_ns,
-                    end_ns=profiling_end_ns,
-                    error_summary=error_summary,
-                    warmup_start_ns=warmup_phase_stats.start_ns,
-                    warmup_end_ns=warmup_phase_stats.requests_end_ns,
-                )
-            )
-        )
-
-        return ProcessServerMetricsResult(
-            results=server_metrics_export_data,
-            error_summary=error_summary,
-        )
-
-    async def _publish_server_metrics_results(self) -> None:
-        """Publish server metrics results independently from inference results.
-
-        Processes and publishes server metrics data via ProcessServerMetricsResultMessage.
-        Called at the end of _process_results to keep server metrics separate from
-        inference metrics in the results pipeline.
-        """
-        self.debug(
-            "_publish_server_metrics_results: calling _process_server_metrics_results..."
-        )
-        try:
-            server_metrics_result = await self._process_server_metrics_results()
-        except Exception as e:  # noqa: BLE001
-            self.exception(f"Failed to process server metrics results: {e!r}")
-            server_metrics_result = ProcessServerMetricsResult(results=None)
-        self.debug(
-            "_publish_server_metrics_results: publishing ProcessServerMetricsResultMessage..."
-        )
-        await self.publish(
-            ProcessServerMetricsResultMessage(
-                service_id=self.service_id,
-                server_metrics_result=server_metrics_result,
-            )
-        )
-        self.debug(
-            "_publish_server_metrics_results: published ProcessServerMetricsResultMessage"
-        )
 
 
 def main() -> None:

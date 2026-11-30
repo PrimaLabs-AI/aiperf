@@ -51,6 +51,10 @@ class FakeTokenizer:
         """Decode token IDs to string."""
         return TOKEN * len(token_ids)
 
+    def num_prompt_special_tokens(self) -> int:
+        """No special tokens are prepended, matching this fake's encode()."""
+        return 0
+
     @property
     def bos_token_id(self) -> int:
         return 1
@@ -64,8 +68,9 @@ class FakeTokenizer:
         return None
 
     @property
-    def block_separation_token_id(self) -> int:
-        return 1
+    def block_separation_token_id(self) -> int | None:
+        return None
 
-    def num_prompt_special_tokens(self) -> int:
-        return 0
+    @property
+    def word_start_token_ids(self) -> frozenset[int] | None:
+        return None

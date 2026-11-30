@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from aiperf.common.base_component_service import BaseComponentService
+from aiperf.common.control_structs import Command
 from aiperf.common.enums import (
     CommAddress,
     CommandType,
@@ -17,15 +18,13 @@ from aiperf.common.environment import Environment
 from aiperf.common.hooks import on_command, on_init, on_stop
 from aiperf.common.messages import (
     PhaseBaselineRequestMessage,
-    ProfileCancelCommand,
-    ProfileCompleteCommand,
-    ProfileConfigureCommand,
     TelemetryRecordsMessage,
     TelemetryStatusMessage,
 )
 from aiperf.common.mixins import BaselineCollectorMixin
 from aiperf.common.models import ErrorDetails, TelemetryRecord
 from aiperf.common.protocols import PushClientProtocol
+from aiperf.common.redact import redact_url
 from aiperf.gpu_telemetry.protocols import GPUTelemetryCollectorProtocol
 from aiperf.plugin import plugins
 from aiperf.plugin.enums import GPUTelemetryCollectorType, PluginType
@@ -34,6 +33,11 @@ if TYPE_CHECKING:
     from aiperf.config.resolution.plan import BenchmarkRun
 
 __all__ = ["GPUTelemetryManager"]
+
+
+def _redacted(value: object) -> str:
+    """Text with endpoint credentials removed; aiohttp errors embed the URL."""
+    return redact_url(str(value))
 
 
 @dataclass(slots=True)
@@ -123,6 +127,13 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
 
         # Task for delayed shutdown, created when no endpoints are reachable
         self._shutdown_task: asyncio.Task[None] | None = None
+        # Records and the terminal marker share one PUSH socket and one lock.
+        # Closing admission under that lock makes the marker a causal boundary:
+        # every accepted record is queued before it and none can follow it.
+        self._records_push_lock = asyncio.Lock()
+        self._telemetry_records_closed = False
+        self._completion_marker_sent = False
+        self._telemetry_sequence = 0
 
     @staticmethod
     def _normalize_dcgm_url(url: str) -> str:
@@ -177,9 +188,7 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
         pass
 
     @on_command(CommandType.PROFILE_CONFIGURE)
-    async def _profile_configure_command(
-        self, message: ProfileConfigureCommand
-    ) -> None:
+    async def _profile_configure_command(self, message: Command) -> None:
         """Configure the telemetry collectors but don't start them yet.
 
         Creates collector instances based on the configured collector type,
@@ -217,14 +226,24 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
                     kwargs={},
                 )
             ]
-        return [
-            _CollectorCandidate(
-                collector_type=self._collector_type,
-                collector_id=f"collector_{dcgm_url.replace(':', '_').replace('/', '_')}",
-                kwargs={"dcgm_url": dcgm_url},
+        candidates: list[_CollectorCandidate] = []
+        seen: dict[str, int] = {}
+        for dcgm_url in self._dcgm_endpoints:
+            # Built from the redacted URL so the id carries no credentials, and
+            # suffixed so endpoints that differ only in credentials stay distinct.
+            base_id = (
+                f"collector_{redact_url(dcgm_url).replace(':', '_').replace('/', '_')}"
             )
-            for dcgm_url in self._dcgm_endpoints
-        ]
+            count = seen.get(base_id, 0)
+            seen[base_id] = count + 1
+            candidates.append(
+                _CollectorCandidate(
+                    collector_type=self._collector_type,
+                    collector_id=base_id if count == 0 else f"{base_id}_{count}",
+                    kwargs={"dcgm_url": dcgm_url},
+                )
+            )
+        return candidates
 
     async def _configure_reachable_collectors(
         self, candidates: list[_CollectorCandidate]
@@ -246,16 +265,19 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
                     error_callback=self._on_telemetry_error,
                     collector_id=candidate.collector_id,
                 )
+                # Collectors stay keyed by the real URL, which is unique; every
+                # value that reaches records, logs or status uses the redacted one.
                 source_identifier = collector.endpoint_url
-                configured_sources.append(source_identifier)
+                shown = redact_url(source_identifier)
+                configured_sources.append(shown)
                 is_reachable = await collector.is_url_reachable()
                 if not is_reachable:
-                    self.warning(f"GPU Telemetry: {source_identifier} is not reachable")
+                    self.warning(f"GPU Telemetry: {shown} is not reachable")
                     continue
 
                 self._collectors[source_identifier] = collector
-                self._collector_id_to_url[candidate.collector_id] = source_identifier
-                self.debug(f"GPU Telemetry: {source_identifier} is reachable")
+                self._collector_id_to_url[candidate.collector_id] = shown
+                self.debug(f"GPU Telemetry: {shown} is reachable")
                 baseline_failure_reason = await self._capture_collector_baseline(
                     collector,
                     candidate.collector_id,
@@ -264,12 +286,15 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
                 if baseline_failure_reason is not None:
                     failure_reason = baseline_failure_reason
             except RuntimeError as e:
-                failure_reason = str(e)
-                self.error(f"GPU Telemetry: {e}")
+                failure_reason = _redacted(e)
+                self.error(f"GPU Telemetry: {failure_reason}")
             except Exception as e:  # fault-tolerant telemetry
-                failure_reason = f"{collector_name} configuration failed: {e}"
+                failure_reason = (
+                    f"{collector_name} configuration failed: {_redacted(e)}"
+                )
                 self.error(
-                    f"GPU Telemetry: Failed to configure {collector_name} collector: {e}"
+                    f"GPU Telemetry: Failed to configure {collector_name} collector: "
+                    f"{_redacted(e)}"
                 )
         return configured_sources, failure_reason
 
@@ -279,32 +304,33 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
         collector_id: str,
         source_identifier: str,
     ) -> str | None:
-        self.info(f"GPU Telemetry: Capturing baseline metrics from {source_identifier}")
+        shown = redact_url(source_identifier)
+        self.info(f"GPU Telemetry: Capturing baseline metrics from {shown}")
         try:
             await collector.initialize()
         except (Exception, asyncio.CancelledError) as e:
             self.warning(
-                f"GPU Telemetry: Failed to initialize {source_identifier} during "
-                f"baseline capture, disabling collector: {e!r}"
+                f"GPU Telemetry: Failed to initialize {shown} during "
+                f"baseline capture, disabling collector: {redact_url(repr(e))}"
             )
             self._collectors.pop(source_identifier, None)
             self._collector_id_to_url.pop(collector_id, None)
-            return f"{source_identifier} initialization failed: {e}"
+            return f"{shown} initialization failed: {_redacted(e)}"
 
         try:
             await collector.collect_and_process_metrics()
-            self.debug(f"GPU Telemetry: Captured baseline from {source_identifier}")
+            self.debug(f"GPU Telemetry: Captured baseline from {shown}")
         except Exception as e:  # baseline scrape best-effort
             self.warning(
-                f"GPU Telemetry: Failed to capture baseline from {source_identifier} "
-                f"(collector remains enabled): {e}"
+                f"GPU Telemetry: Failed to capture baseline from {shown} "
+                f"(collector remains enabled): {_redacted(e)}"
             )
         return None
 
     async def _send_configure_status(
         self, configured_sources: list[str], failure_reason: str | None
     ) -> None:
-        reachable_endpoints = list(self._collectors.keys())
+        reachable_endpoints = [redact_url(url) for url in self._collectors]
         reachable_defaults = [
             ep
             for ep in Environment.GPU.DEFAULT_DCGM_ENDPOINTS
@@ -349,12 +375,14 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             try:
                 await collector.collect_and_process_metrics()
             except Exception as exc:  # one failed endpoint should not skip others
-                errors.append(f"{telemetry_source_url}: {type(exc).__name__}: {exc}")
+                errors.append(
+                    f"{redact_url(telemetry_source_url)}: {type(exc).__name__}: {_redacted(exc)}"
+                )
         if errors:
             raise RuntimeError("; ".join(errors))
 
     @on_command(CommandType.PROFILE_START)
-    async def _on_start_profiling(self, message) -> None:
+    async def _on_start_profiling(self, message: Command) -> None:
         """Start all telemetry collectors.
 
         Initializes and starts each configured collector.
@@ -364,7 +392,10 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             message: Profile start command from SystemController
         """
         if not self._collectors:
-            # Telemetry disabled status already sent in _profile_configure_command, only shutdown here
+            # Telemetry disabled status was sent during configuration. Its
+            # records completion marker must be sent before scheduling teardown:
+            # the service may be reaped before the delayed shutdown runs.
+            await self._send_collection_complete_marker()
             self._shutdown_task = self.execute_async(self._delayed_shutdown())
             return
 
@@ -374,7 +405,10 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
                 await collector.start()
                 started_count += 1
             except Exception as e:  # fault-tolerant telemetry
-                self.error(f"Failed to start collector for {telemetry_source_url}: {e}")
+                self.error(
+                    f"Failed to start collector for {redact_url(telemetry_source_url)}: "
+                    f"{_redacted(e)}"
+                )
 
         if started_count == 0:
             self.warning("No GPU telemetry collectors successfully started")
@@ -388,9 +422,7 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             return
 
     @on_command(CommandType.PROFILE_CANCEL)
-    async def _handle_profile_cancel_command(
-        self, message: ProfileCancelCommand
-    ) -> None:
+    async def _handle_profile_cancel_command(self, message: Command) -> None:
         """Stop all telemetry collectors when profiling is cancelled.
 
         Called when user cancels profiling or an error occurs during profiling.
@@ -400,11 +432,10 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             message: Profile cancel command from SystemController
         """
         await self._stop_all_collectors()
+        await self._send_collection_complete_marker()
 
     @on_command(CommandType.PROFILE_COMPLETE)
-    async def _handle_profile_complete_command(
-        self, message: ProfileCompleteCommand
-    ) -> None:
+    async def _handle_profile_complete_command(self, message: Command) -> None:
         """Trigger final scrape when profiling completes.
 
         Ensures GPU telemetry captures final state for accurate counter deltas.
@@ -417,6 +448,7 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
         """
         if not self._collectors:
             self.debug("GPU Telemetry: Already stopped, skipping final scrape")
+            await self._send_collection_complete_marker()
             return
 
         self.info("GPU Telemetry: Profiling complete, capturing final metrics...")
@@ -425,14 +457,17 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             try:
                 await collector.collect_and_process_metrics()
                 self.debug(
-                    f"GPU Telemetry: Captured final state from {telemetry_source_url}"
+                    f"GPU Telemetry: Captured final state from "
+                    f"{redact_url(telemetry_source_url)}"
                 )
             except Exception as e:
                 self.warning(
-                    f"GPU Telemetry: Failed to capture final state from {telemetry_source_url}: {e}"
+                    f"GPU Telemetry: Failed to capture final state from "
+                    f"{redact_url(telemetry_source_url)}: {_redacted(e)}"
                 )
 
         await self._stop_all_collectors()
+        await self._send_collection_complete_marker()
 
     @on_stop
     async def _telemetry_manager_stop(self) -> None:
@@ -451,6 +486,7 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
         has time to be published and transmitted to the SystemController.
         """
         await asyncio.sleep(Environment.GPU.SHUTDOWN_DELAY)
+        await self._send_collection_complete_marker()
         await asyncio.shield(self.stop())
 
     async def _stop_all_collectors(self) -> None:
@@ -471,7 +507,10 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             try:
                 await collector.stop()
             except Exception as e:  # fault-tolerant telemetry
-                self.error(f"Failed to stop collector for {telemetry_source_url}: {e}")
+                self.error(
+                    f"Failed to stop collector for {redact_url(telemetry_source_url)}: "
+                    f"{_redacted(e)}"
+                )
 
     async def _on_telemetry_records(
         self, records: list[TelemetryRecord], collector_id: str
@@ -490,19 +529,67 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             return
 
         try:
-            telemetry_source_url = self._collector_id_to_url.get(collector_id, "")
-            message = TelemetryRecordsMessage(
-                service_id=self.service_id,
-                collector_id=collector_id,
-                telemetry_source_url=telemetry_source_url,
-                records=records,
-                error=None,
-            )
-
-            await self.records_push_client.push(message)
+            async with self._records_push_lock:
+                if self._telemetry_records_closed:
+                    self.debug(
+                        "GPU Telemetry: Ignoring a collector callback after the "
+                        "completion boundary"
+                    )
+                    return
+                telemetry_source_url = self._collector_id_to_url.get(collector_id, "")
+                sequence = self._telemetry_sequence + 1
+                message = TelemetryRecordsMessage(
+                    service_id=self.service_id,
+                    collector_id=collector_id,
+                    telemetry_source_url=telemetry_source_url,
+                    records=records,
+                    error=None,
+                    sequence=sequence,
+                )
+                await self.records_push_client.push(message)
+                self._telemetry_sequence = sequence
 
         except Exception as e:
             self.error(f"Failed to send telemetry records: {e}")
+
+    async def _send_collection_complete_marker(self) -> None:
+        """Close record admission and queue an in-band completion marker.
+
+        The command response travels over PUB/SUB and can overtake telemetry on
+        the records PUSH/PULL socket. This marker shares the records socket, so
+        RecordsManager can wait for a causal boundary before finalizing its
+        JSONL stream exporters.
+
+        Best-effort: several callers are shutdown paths, so a dead push
+        transport must not turn a clean teardown into an exception. Both the
+        closed-admission flag and the sent-flag are only latched on success,
+        leaving a later caller free to retry. Records/errors that arrive
+        while this call is in flight still see admission open, since the
+        flag flip and the push happen under the same lock they check.
+        ``CancelledError`` is not an ``Exception`` and so still propagates.
+        """
+        async with self._records_push_lock:
+            if self._completion_marker_sent:
+                return
+            try:
+                await self.records_push_client.push(
+                    TelemetryRecordsMessage(
+                        service_id=self.service_id,
+                        collector_id=self.service_id,
+                        telemetry_source_url="",
+                        records=[],
+                        error=None,
+                        sequence=self._telemetry_sequence,
+                        collection_complete=True,
+                    )
+                )
+            except Exception as e:
+                self.warning(
+                    f"GPU Telemetry: Failed to send collection-complete marker: {e!r}"
+                )
+                return
+            self._telemetry_records_closed = True
+            self._completion_marker_sent = True
 
     async def _on_telemetry_error(self, error: ErrorDetails, collector_id: str) -> None:
         """Async callback for receiving telemetry errors from collectors.
@@ -516,16 +603,32 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
         """
 
         try:
-            telemetry_source_url = self._collector_id_to_url.get(collector_id, "")
-            error_message = TelemetryRecordsMessage(
-                service_id=self.service_id,
-                collector_id=collector_id,
-                telemetry_source_url=telemetry_source_url,
-                records=[],
-                error=error,
-            )
+            async with self._records_push_lock:
+                if self._telemetry_records_closed:
+                    self.debug(
+                        "GPU Telemetry: Ignoring a collector error after the "
+                        "completion boundary"
+                    )
+                    return
+                telemetry_source_url = self._collector_id_to_url.get(collector_id, "")
+                sequence = self._telemetry_sequence + 1
+                error_message = TelemetryRecordsMessage(
+                    service_id=self.service_id,
+                    collector_id=collector_id,
+                    telemetry_source_url=telemetry_source_url,
+                    records=[],
+                    # aiohttp errors embed the request URL, credentials included.
+                    error=error.model_copy(
+                        update={
+                            "message": _redacted(error.message),
+                            "cause": _redacted(error.cause) if error.cause else None,
+                        }
+                    ),
+                    sequence=sequence,
+                )
 
-            await self.records_push_client.push(error_message)
+                await self.records_push_client.push(error_message)
+                self._telemetry_sequence = sequence
 
         except Exception as e:
             self.error(f"Failed to send telemetry error message: {e}")
@@ -550,12 +653,16 @@ class GPUTelemetryManager(BaselineCollectorMixin, BaseComponentService):
             endpoints_reachable: Telemetry source URLs that are accessible
         """
         try:
+            # Every status path goes through here, so this is where endpoint
+            # credentials are kept out of the published message.
             status_message = TelemetryStatusMessage(
                 service_id=self.service_id,
                 enabled=enabled,
-                reason=reason,
-                endpoints_configured=endpoints_configured or [],
-                endpoints_reachable=endpoints_reachable or [],
+                reason=redact_url(reason) if reason else reason,
+                endpoints_configured=[
+                    redact_url(u) for u in endpoints_configured or []
+                ],
+                endpoints_reachable=[redact_url(u) for u in endpoints_reachable or []],
             )
 
             await self.publish(status_message)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for centralized API key / credential redaction."""
 
+from shlex import quote
 from unittest.mock import MagicMock, patch
 
 import aiohttp
@@ -15,7 +16,9 @@ from aiperf.common.redact import (
     _SENSITIVE_HEADER_NAMES,
     REDACTED_VALUE,
     extract_sensitive_headers,
+    has_sensitive_query_parameters,
     redact_cli_command,
+    redact_endpoint_spec,
     redact_headers,
     redact_string,
     redact_url,
@@ -154,6 +157,131 @@ class TestExtractSensitiveHeaders:
         # `sensitive`, child overlays.
         reconstructed = {**redacted, **sensitive}
         assert reconstructed == orig
+
+
+# =============================================================================
+# Custom auth-bearing headers (arbitrary user-supplied names)
+# =============================================================================
+
+
+class TestCustomAuthHeaderRedaction:
+    """``EndpointConfig.headers`` accepts arbitrary header names, so an
+    exact-name allowlist can never be complete. Credential-shaped names must be
+    caught even when the exact name was never enumerated.
+    """
+
+    @pytest.mark.parametrize(
+        "header_name",
+        [
+            param("Cookie", id="cookie"),
+            param("Set-Cookie", id="set-cookie"),
+            param("X-Auth-Token", id="x-auth-token"),
+            param("X-Access-Token", id="x-access-token"),
+            param("X-Session-Token", id="x-session-token"),
+            param("X-CSRF-Token", id="x-csrf-token"),
+            param("Proxy-Authorization", id="proxy-authorization"),
+            param("X-Acme-Token", id="vendor-token"),
+            param("X-Tenant-Secret", id="vendor-secret"),
+            param("X-Db-Password", id="password"),
+            param("X-Hub-Signature-256", id="signature"),
+            param("X-Vendor-Credential", id="credential"),
+            param("X-Custom-ApiKey", id="apikey-no-dash"),
+            param("X-Authorization", id="x-authorization"),
+        ],
+    )  # fmt: skip
+    def test_custom_auth_headers_are_redacted(self, header_name: str) -> None:
+        assert redact_headers({header_name: "secret-value"}) == {
+            header_name: REDACTED_VALUE
+        }
+
+    @pytest.mark.parametrize(
+        "header_name",
+        [
+            param("Content-Type", id="content-type"),
+            param("Accept", id="accept"),
+            param("X-Request-ID", id="x-request-id"),
+            param("User-Agent", id="user-agent"),
+            param("Cache-Control", id="cache-control"),
+            param("X-API-Version", id="x-api-version"),
+            param("X-Forwarded-For", id="x-forwarded-for"),
+            param("X-User-Email", id="x-user-email"),
+        ],
+    )  # fmt: skip
+    def test_benign_headers_are_not_over_redacted(self, header_name: str) -> None:
+        assert redact_headers({header_name: "plain"}) == {header_name: "plain"}
+
+    @pytest.mark.parametrize(
+        "header_name",
+        [
+            param("Cookie", id="cookie"),
+            param("X-Auth-Token", id="x-auth-token"),
+            param("X-Acme-Token", id="vendor-token"),
+        ],
+    )  # fmt: skip
+    def test_redaction_and_extraction_gates_agree(self, header_name: str) -> None:
+        """The out-of-band extractor must cover exactly what the redactor hides.
+
+        Both gates also drive ``validate_kubernetes_credential_transport``, so a
+        disagreement means a credential gets redacted from the config but is
+        never required to come from a Secret (leaking into a ConfigMap instead).
+        """
+        headers = {header_name: "secret-value"}
+        assert redact_headers(headers) == {header_name: REDACTED_VALUE}
+        assert extract_sensitive_headers(headers) == headers
+
+    def test_endpoint_config_serialization_hides_custom_auth_headers(self) -> None:
+        """The real serialization path, not just the helper, must redact."""
+        config = EndpointConfig(
+            urls=["http://localhost:8000"],
+            headers={"Cookie": "session=abc", "X-Auth-Token": "tok-123"},
+        )
+
+        dumped = config.model_dump(mode="json")
+
+        assert "session=abc" not in str(dumped)
+        assert "tok-123" not in str(dumped)
+        assert dumped["headers"]["Cookie"] == REDACTED_VALUE
+        assert dumped["headers"]["X-Auth-Token"] == REDACTED_VALUE
+
+    @pytest.mark.parametrize(
+        "header_name",
+        [
+            param("Authorization", id="authorization"),
+            param("Cookie", id="cookie"),
+            param("X-Auth-Token", id="x-auth-token"),
+            param("X-Acme-Token", id="vendor-token"),
+        ],
+    )  # fmt: skip
+    def test_k8s_transport_requires_secret_for_custom_auth_headers(
+        self, header_name: str
+    ) -> None:
+        """Credential-bearing headers must arrive via a Secret, not a ConfigMap.
+
+        Without a Secret-backed env var the whole BenchmarkRun (headers
+        included) is model_dumped into a plaintext ConfigMap.
+        """
+        from aiperf.common.endpoint_credentials import (
+            validate_kubernetes_credential_transport,
+        )
+
+        config = EndpointConfig(
+            urls=["http://localhost:8000"], headers={header_name: "secret-value"}
+        )
+
+        with pytest.raises(ValueError, match="Secret-backed"):
+            validate_kubernetes_credential_transport(config, pod_env=[], datasets=[])
+
+    def test_k8s_transport_allows_benign_headers_without_a_secret(self) -> None:
+        """Non-credential headers must not force a Secret on every run."""
+        from aiperf.common.endpoint_credentials import (
+            validate_kubernetes_credential_transport,
+        )
+
+        config = EndpointConfig(
+            urls=["http://localhost:8000"], headers={"X-Request-ID": "req-001"}
+        )
+
+        validate_kubernetes_credential_transport(config, pod_env=[], datasets=[])
 
 
 # =============================================================================
@@ -761,6 +889,73 @@ class TestRedactCliCommandSecrets:
             assert secret not in result, f"Secret {secret!r} leaked in: {result}"
         assert REDACTED_VALUE in result
 
+    @pytest.mark.parametrize("separator", [" ", "="])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            param(
+                quote('{"token": "profiler-secret", "num_steps": 2}'),
+                id="single-quoted",
+            ),
+            param(r'"{\"token\": \"profiler-secret\"}"', id="double-quoted"),
+            param(r"{\"token\":\"profiler-secret\"}", id="unquoted"),
+            param(
+                quote('{"token": "profiler-secret\'s value"}'), id="escaped-apostrophe"
+            ),
+        ],
+    )
+    def test_profiler_start_body_redacted(self, separator: str, value: str) -> None:
+        """Hide the whole JSON shell argument while preserving subsequent flags."""
+        cmd = f"aiperf profile --server-profiler-start-body{separator}{value} --concurrency 2"
+        assert redact_cli_command(cmd) == (
+            f"aiperf profile --server-profiler-start-body{separator}'{REDACTED_VALUE}' --concurrency 2"
+        )
+
+    @pytest.mark.parametrize(
+        "flag,separator",
+        [
+            ("--url", " "),
+            ("-u", " "),
+            ("--server-profiler-url", " "),
+            ("--server-profiler-url", "="),
+        ],
+    )
+    @pytest.mark.parametrize("wrapper", ["", "'", '"'])
+    def test_query_credentials_redacted_in_all_url_values(
+        self, flag: str, separator: str, wrapper: str
+    ) -> None:
+        """Every URL query is redacted without consuming quotes or later flags."""
+        urls = [
+            "https://worker1?token=first-secret",
+            "worker2?token=second-secret&region=us",
+        ]
+        values = " ".join(f"{wrapper}{url}{wrapper}" for url in urls)
+        cmd = f"aiperf profile {flag}{separator}{values} --model token=public"
+
+        assert redact_cli_command(cmd) == (
+            f"aiperf profile {flag}{separator}'https://worker1?token={REDACTED_VALUE}' "
+            f"'worker2?token={REDACTED_VALUE}&region=us' --model token=public"
+        )
+
+    @pytest.mark.parametrize("separator", [" ", "="])
+    @pytest.mark.parametrize("wrapper", ["'", '"'])
+    def test_quoted_url_query_whitespace_redacted(
+        self, separator: str, wrapper: str
+    ) -> None:
+        """Redact complete first and later query values containing spaces."""
+        cmd = (
+            f"aiperf profile --server-profiler-url{separator}"
+            f"{wrapper}http://first?token=first secret{wrapper}  "
+            f"{wrapper}http://second?token=second secret&region=us west{wrapper}"
+            "\t--model 'public model'"
+        )
+        assert redact_cli_command(cmd) == (
+            f"aiperf profile --server-profiler-url{separator}"
+            f"'http://first?token={REDACTED_VALUE}'  "
+            f"'http://second?token={REDACTED_VALUE}&region=us west'"
+            "\t--model 'public model'"
+        )
+
 
 _MUST_KEEP_CASES = [
     # Normal flags and values
@@ -1107,6 +1302,18 @@ class TestRedactCliCommandUrlFlags:
                 ["--url", "@host1", "@host2"],
                 id="multi-url-scheme-less-bare-userinfo-quoted",
             ),
+            param(
+                "aiperf profile --server-profiler-url user1:pass1@worker1:9090 user2:pass2@worker2:9090",
+                ["user1:pass1", "user2:pass2"],
+                ["--server-profiler-url", "@worker1:9090", "@worker2:9090"],
+                id="profiler-multi-url-scheme-less-userinfo",
+            ),
+            param(
+                "aiperf profile --server-profiler-url 'user1:pass1@worker1:9090?token=first-secret' 'user2:pass2@worker2:9090'",
+                ["user1:pass1", "user2:pass2", "first-secret"],
+                ["--server-profiler-url", "@worker1:9090", "@worker2:9090"],
+                id="profiler-multi-url-quoted-userinfo-and-query",
+            ),
         ],
     )  # fmt: skip
     def test_multi_url_consume_multiple_redacts_all(
@@ -1169,6 +1376,33 @@ class TestRedactCliCommandUrlFlags:
     @pytest.mark.parametrize(
         "cmd",
         [
+            param(
+                "aiperf profile --input-file https://b/t.jsonl?X-Amz-Signature=deadbeef",
+                id="space-unquoted",
+            ),
+            param(
+                "aiperf profile --input-file 'https://b/t.jsonl?X-Amz-Signature=deadbeef'",
+                id="space-quoted",
+            ),
+            param(
+                "aiperf profile --input-file=https://b/t.jsonl?X-Amz-Signature=deadbeef",
+                id="equals",
+            ),
+        ],
+    )  # fmt: skip
+    def test_input_file_presigned_signature_redacted(self, cmd: str):
+        result = redact_cli_command(cmd)
+        assert "deadbeef" not in result, f"Signature leaked in: {result}"
+        assert f"X-Amz-Signature={REDACTED_VALUE}" in result
+        assert "https://b/t.jsonl?" in result
+
+    def test_input_file_local_path_unchanged(self):
+        cmd = "aiperf profile --input-file /data/t.jsonl"
+        assert redact_cli_command(cmd) == cmd
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
             param("aiperf profile --url 'http://localhost:8000'", id="plain-url"),
             param(
                 "aiperf profile --url 'http://host/users@example.com'",
@@ -1181,6 +1415,11 @@ class TestRedactCliCommandUrlFlags:
             param(
                 "aiperf profile --url http://localhost:8000 --model foo@bar",
                 id="stray-safety-net-does-not-touch-non-url-arg",
+            ),
+            param(
+                "aiperf profile --server-profiler-url worker1 "
+                "'worker2?contact=alice:team@corp.com'",
+                id="later-profiler-url-query-email",
             ),
         ],
     )  # fmt: skip
@@ -1464,6 +1703,42 @@ class TestCliCommandRedaction:
         assert "sk-12345" not in cmd
         assert REDACTED_VALUE in cmd
 
+    @pytest.mark.parametrize("inline", [False, True])
+    def test_profiler_start_body_redacted_in_cli_command(self, inline: bool) -> None:
+        """Redact opaque JSON before command assembly without changing argv."""
+        body = '{"token": "profiler-secret\'s value", "num_steps": 2}'
+        flag = "--server-profiler-start-body"
+        args = [f"{flag}={body}"] if inline else [flag, body]
+        argv = ["aiperf", "profile", *args, "--concurrency", "2"]
+        original = argv.copy()
+
+        cmd = self._build_cli_command(argv)
+
+        assert "profiler-secret" not in cmd
+        assert "num_steps" not in cmd
+        assert REDACTED_VALUE in cmd
+        assert "--concurrency 2" in cmd
+        assert argv == original
+
+    @pytest.mark.parametrize("flag", ["--url", "-u", "--server-profiler-url"])
+    def test_all_url_query_credentials_redacted_in_cli_command(self, flag: str) -> None:
+        """Command assembly must redact later URL values as well as the first."""
+        cmd = self._build_cli_command(
+            [
+                "aiperf",
+                "profile",
+                flag,
+                "https://worker1?token=first-secret",
+                "https://worker2?token=second-secret&region=us",
+                "--model",
+                "public-model",
+            ]
+        )
+        assert "first-secret" not in cmd
+        assert "second-secret" not in cmd
+        assert f"https://worker2?token={REDACTED_VALUE}&region=us'" in cmd
+        assert "public-model" in cmd
+
     @pytest.mark.parametrize(
         "flag, header_value, secret",
         [
@@ -1672,7 +1947,7 @@ class TestAioHttpTraceRedaction:
 
 
 class TestRedactUrl:
-    """Tests for redact_url() — strip userinfo from URLs without false positives."""
+    """Tests for redact_url() credential removal without false positives."""
 
     @pytest.mark.parametrize(
         "url,expected",
@@ -1761,6 +2036,200 @@ class TestRedactUrl:
         regardless of scheme.
         """
         assert redact_url(uri) == expected
+
+    @pytest.mark.parametrize(
+        "url,expected",
+        [
+            param(
+                "https://host/v1?api_key=sk-secret&model=llama",
+                f"https://host/v1?api_key={REDACTED_VALUE}&model=llama",
+                id="api-key",
+            ),
+            param(
+                "https://host/v1?region=us&X-Amz-Signature=deadbeef",
+                f"https://host/v1?region=us&X-Amz-Signature={REDACTED_VALUE}",
+                id="signed-url",
+            ),
+            param(
+                "https://user:pass@host/v1?token=secret#fragment",
+                f"https://{REDACTED_VALUE}@host/v1?token={REDACTED_VALUE}#fragment",
+                id="userinfo-and-token",
+            ),
+        ],
+    )  # fmt: skip
+    def test_sensitive_query_parameters_are_redacted(
+        self, url: str, expected: str
+    ) -> None:
+        assert redact_url(url) == expected
+
+    def test_similarly_named_noncredential_query_parameters_are_unchanged(self) -> None:
+        url = "https://host/v1?token_count=128&monkey=capuchin&email=a@b.com"
+        assert redact_url(url) == url
+
+    @pytest.mark.parametrize(
+        "url,expected",
+        [
+            param("https://h/t.jsonl?X-Amz-Signature=abc", True, id="signature"),
+            param("https://h/t.jsonl?a=1&api%5Fkey=abc", True, id="encoded-name"),
+            param("https://h/t.jsonl?%74oken=abc", True, id="encoded-first-char"),
+            param("https://h/t.jsonl?page=2", False, id="plain-query"),
+            param("https://h/t.jsonl?token_count=128", False, id="similar-name"),
+            param("https://h/t.jsonl", False, id="no-query"),
+            param("https://h/t.jsonl?token=abc#frag", True, id="with-fragment"),
+        ],
+    )  # fmt: skip
+    def test_has_sensitive_query_parameters(self, url: str, expected: bool) -> None:
+        assert has_sensitive_query_parameters(url) is expected
+
+    @pytest.mark.parametrize(
+        "url,expected",
+        [
+            param(
+                "http://h/v1?api_key=secret",
+                f"http://h/v1?api_key={REDACTED_VALUE}",
+                id="plain-name",
+            ),
+            param(
+                "http://h/v1?api%5Fkey=secret",
+                f"http://h/v1?api%5Fkey={REDACTED_VALUE}",
+                id="encoded-underscore",
+            ),
+            param(
+                "http://h/v1?%61pi_key=secret",
+                f"http://h/v1?%61pi_key={REDACTED_VALUE}",
+                id="encoded-leading-letter",
+            ),
+            param(
+                "http://h/v1?x%2Damz%2Dsignature=secret",
+                f"http://h/v1?x%2Damz%2Dsignature={REDACTED_VALUE}",
+                id="encoded-hyphens-aws-signature",
+            ),
+            param(
+                "http://h/v1?api+key=secret",
+                f"http://h/v1?api+key={REDACTED_VALUE}",
+                id="plus-encoded-space",
+            ),
+            param(
+                "http://h/v1?model=llama&%74oken=secret#frag",
+                f"http://h/v1?model=llama&%74oken={REDACTED_VALUE}#frag",
+                id="encoded-name-mid-query-with-fragment",
+            ),
+        ],
+    )  # fmt: skip
+    def test_percent_encoded_sensitive_parameter_names_are_redacted(
+        self, url: str, expected: str
+    ) -> None:
+        """A server percent-decodes the parameter name before dispatching, so
+        every encoding of ``api_key`` names the same parameter and must redact.
+        """
+        assert redact_url(url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            param("http://h/v1?mon%6Bey=capuchin", id="encoded-monkey"),
+            param("http://h/v1?token%5Fcount=128", id="encoded-token-count"),
+            param("http://h/v1?%6Dodel=llama", id="encoded-model"),
+            param("http://h/v1?%FF%FEkey=x", id="undecodable-octets"),
+        ],
+    )  # fmt: skip
+    def test_percent_encoded_nonsensitive_parameters_are_untouched(
+        self, url: str
+    ) -> None:
+        """Decoding must not normalize or rewrite parameters we do not redact."""
+        assert redact_url(url) == url
+
+
+class TestRedactEndpointSpec:
+    """Tests for credential-safe CR and Python benchmark configuration copies."""
+
+    @pytest.mark.parametrize("profiler_key", ["serverProfiler", "server_profiler"])
+    @pytest.mark.parametrize("body_key", ["startBody", "start_body"])
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_profiler_urls_redacted_without_mutation(
+        self, profiler_key: str, body_key: str, wrapped: bool
+    ) -> None:
+        """Redact profiler queries in both CR and Python config views."""
+        urls = [
+            "http://worker:9090?token=profiler-secret&region=us",
+            "http://worker2:9090",
+        ]
+        body = {"num_steps": 2, "token": "body-secret"}
+        benchmark = {"endpoint": {profiler_key: {"urls": urls, body_key: body}}}
+        spec = {"benchmark": benchmark} if wrapped else benchmark
+
+        safe = redact_endpoint_spec(spec)
+        safe_benchmark = safe["benchmark"] if wrapped else safe
+
+        assert safe_benchmark["endpoint"][profiler_key] == {
+            "urls": [f"http://worker:9090?token={REDACTED_VALUE}&region=us", urls[1]],
+            body_key: REDACTED_VALUE,
+        }
+        assert benchmark["endpoint"][profiler_key]["urls"] == urls
+        assert urls[0] == "http://worker:9090?token=profiler-secret&region=us"
+        assert benchmark["endpoint"][profiler_key][body_key] == body
+
+    def test_redacts_public_and_python_endpoint_shapes_without_mutation(self) -> None:
+        spec = {
+            "benchmark": {
+                "endpoint": {
+                    "apiKey": "public-secret",
+                    "api_key": "python-secret",
+                    "urls": ["https://user:pass@host/v1?api_key=query-secret&model=m"],
+                    "headers": {
+                        "Authorization": "Bearer header-secret",
+                        "X-Trace-ID": "trace-1",
+                    },
+                }
+            }
+        }
+
+        safe = redact_endpoint_spec(spec)
+        endpoint = safe["benchmark"]["endpoint"]
+
+        assert endpoint["apiKey"] == REDACTED_VALUE
+        assert endpoint["api_key"] == REDACTED_VALUE
+        assert endpoint["headers"] == {
+            "Authorization": REDACTED_VALUE,
+            "X-Trace-ID": "trace-1",
+        }
+        assert endpoint["urls"] == [
+            f"https://{REDACTED_VALUE}@host/v1?api_key={REDACTED_VALUE}&model=m"
+        ]
+        assert spec["benchmark"]["endpoint"]["apiKey"] == "public-secret"
+        assert spec["benchmark"]["endpoint"]["headers"]["Authorization"] == (
+            "Bearer header-secret"
+        )
+
+    @pytest.mark.parametrize(
+        "benchmark",
+        [
+            param({"datasets": [{"name": "main", "path": "https://h/t.jsonl?X-Amz-Signature=topsecret"}]}, id="string-path"),
+            param({"datasets": [{"name": "main", "path": {"ref": "https://h/t.jsonl?sig=topsecret&se=2026-10-15", "resolved_version": "etag:1"}}]}, id="pinned-path"),
+            param({"datasets": {"main": {"path": "https://h/t.jsonl?X-Goog-Signature=topsecret"}}}, id="named-map"),
+            param({"dataset": {"path": "https://user:topsecret@h/t.jsonl"}}, id="shorthand-userinfo"),
+        ],
+    )  # fmt: skip
+    def test_redact_endpoint_spec_redacts_dataset_paths_without_endpoint(
+        self, benchmark: dict
+    ) -> None:
+        spec = {"benchmark": benchmark}
+        safe = redact_endpoint_spec(spec)
+        assert "topsecret" not in str(safe)
+        assert REDACTED_VALUE in str(safe)
+        assert "topsecret" in str(spec)
+
+    def test_redact_endpoint_spec_keeps_public_dataset_paths(self) -> None:
+        spec = {
+            "benchmark": {
+                "datasets": [
+                    {"name": "a", "path": "hf://org/repo@main/data/t.jsonl"},
+                    {"name": "b", "path": {"ref": "s3://bucket/t.jsonl", "resolved_version": "v:1"}},
+                    {"name": "c", "path": "./traces/t.jsonl"},
+                ]
+            }
+        }  # fmt: skip
+        assert redact_endpoint_spec(spec) == spec
 
 
 # =============================================================================

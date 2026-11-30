@@ -14,12 +14,19 @@ from aiperf.common.models import (
     DatasetMetadata,
     TurnMetadata,
 )
+from aiperf.config.flags.cli_config import CLIConfig
 from aiperf.config.rate_series import RateSeriesConfig
 from aiperf.credit.sticky_router import StickyCreditRouter
 from aiperf.credit.structs import Credit
-from aiperf.plugin.enums import ArrivalPattern, DatasetSamplingStrategy, TimingMode
+from aiperf.plugin.enums import (
+    ArrivalPattern,
+    DatasetSamplingStrategy,
+    EndpointType,
+    TimingMode,
+)
 from aiperf.timing.config import CreditPhaseConfig
 from aiperf.timing.phase.runner import PhaseRunner
+from tests.unit.conftest import make_run_from_cli
 
 pytestmark = pytest.mark.looptime
 
@@ -136,6 +143,7 @@ def make_runner(
     conc: MagicMock,
     cancel: MagicMock,
     cb: MagicMock,
+    run=None,
 ) -> PhaseRunner:
     return PhaseRunner(
         config=config,
@@ -145,6 +153,7 @@ def make_runner(
         concurrency_manager=conc,
         cancellation_policy=cancel,
         callback_handler=cb,
+        run=run,
     )
 
 
@@ -164,6 +173,11 @@ def pub() -> MagicMock:
     m.publish_phase_complete = AsyncMock()
     m.publish_progress = AsyncMock()
     m.publish_credits_complete = AsyncMock()
+    m.clear_warmup_boundary_ready = MagicMock()
+    m.wait_for_warmup_boundary_ready = AsyncMock(return_value=True)
+    # Default inactive: barrier requires a positive runtime-active signal.
+    m.server_metrics_runtime_active = False
+    m.server_metrics_collector_count = 0
     return m
 
 
@@ -677,6 +691,60 @@ class TestPhaseRunnerCancellation:
         assert result.grace_period_timeout_triggered is False
 
 
+class TestSendingCompleteExecutionTaskFailure:
+    async def test_request_count_phase_raises_instead_of_hanging(
+        self, runner: PhaseRunner
+    ) -> None:
+        """A request-count phase has no ``expected_duration_sec``, so the
+        sending-complete wait has no timeout to fall back on. If the execution
+        task raises before the last credit is sent, the wait must fail fast and
+        the failure must propagate out of ``_wait_for_sending_complete`` (not
+        be logged and swallowed), matching ``run()``'s existing
+        except -> phase-failure path (#1041)."""
+        runner._lifecycle.start()
+        assert runner._lifecycle.time_left_in_seconds() is None
+
+        async def boom() -> None:
+            raise RuntimeError("send_credit: no workers available for routing")
+
+        runner._execution_task = runner.execute_async(boom())
+
+        with pytest.raises(RuntimeError, match="no workers available"):
+            await asyncio.wait_for(
+                runner._wait_for_sending_complete(MockStrategy()), timeout=5.0
+            )
+
+        # The finally block still ran: sending is marked complete so the rest
+        # of teardown (returning-wait, stats) does not also hang.
+        assert runner._lifecycle.is_sending_complete
+
+    async def test_duration_phase_still_times_out_normally(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+        time_traveler: MagicMock,
+    ) -> None:
+        """Duration-based phases keep their existing bounded-timeout behavior:
+        an execution task that never finishes still surfaces as a normal
+        timeout, not an exception, since #1041 only affects the timeout=None
+        (request-count) branch."""
+        r = make_runner(
+            cfg(reqs=None, dur=0.001), conv_src, pub, router, conc, cancel, cb
+        )
+        r._lifecycle.start()
+        never = asyncio.Event()
+        r._execution_task = r.execute_async(never.wait())
+
+        await r._wait_for_sending_complete(MockStrategy())
+
+        assert r._lifecycle.is_sending_complete
+        assert r._lifecycle.timeout_triggered
+
+
 class TestTimeoutHandling:
     async def test_returns_false_when_event_set(
         self, runner: PhaseRunner, time_traveler: MagicMock
@@ -745,6 +813,95 @@ class TestTimeoutHandling:
         )
         assert result is False
 
+    async def test_indefinite_wait_raises_task_exception_instead_of_hanging(
+        self, runner: PhaseRunner
+    ) -> None:
+        """timeout=None has no bound to fall back on, so a raced task that
+        raises before the event is set must fail the wait fast (#1041) rather
+        than hang forever."""
+        event = asyncio.Event()
+
+        async def boom() -> None:
+            raise RuntimeError("send_credit: no workers available for routing")
+
+        task = asyncio.create_task(boom())
+
+        with pytest.raises(RuntimeError, match="no workers available"):
+            await asyncio.wait_for(
+                runner._wait_for_event_with_timeout(
+                    name="t", event=event, timeout=None, task_to_cancel=task
+                ),
+                timeout=5.0,
+            )
+
+    async def test_indefinite_wait_prioritizes_task_exception_over_simultaneous_event(
+        self, runner: PhaseRunner
+    ) -> None:
+        """If the event is already set and the raced task has already failed
+        by the time the wait begins, both futures can complete on the same
+        tick; the failure must still win, or the phase reports success on a
+        task that raised (CodeRabbit finding on #1041's own fix)."""
+        event = asyncio.Event()
+        event.set()
+
+        async def boom() -> None:
+            raise RuntimeError("send_credit: no workers available for routing")
+
+        task = asyncio.create_task(boom())
+        await asyncio.sleep(0)
+        assert task.done()
+
+        with pytest.raises(RuntimeError, match="no workers available"):
+            await asyncio.wait_for(
+                runner._wait_for_event_with_timeout(
+                    name="t", event=event, timeout=None, task_to_cancel=task
+                ),
+                timeout=5.0,
+            )
+
+    async def test_indefinite_wait_ignores_cancelled_task_and_keeps_waiting(
+        self, runner: PhaseRunner, time_traveler: MagicMock
+    ) -> None:
+        """A cancelled raced task is not a failure: the wait must keep
+        waiting for the event rather than raising CancelledError."""
+        event = asyncio.Event()
+        never = asyncio.Event()
+        task = asyncio.create_task(never.wait())
+        task.cancel()
+
+        async def set_later() -> None:
+            await asyncio.sleep(0.01)
+            event.set()
+
+        asyncio.create_task(set_later())
+        result = await runner._wait_for_event_with_timeout(
+            name="t", event=event, timeout=None, task_to_cancel=task
+        )
+        assert result is False
+
+    async def test_indefinite_wait_falls_through_when_task_finishes_cleanly(
+        self, runner: PhaseRunner, time_traveler: MagicMock
+    ) -> None:
+        """A raced task that finishes with no exception is not a failure
+        either: the wait must keep waiting for the event rather than
+        returning early just because the task is done."""
+        event = asyncio.Event()
+
+        async def finish_quietly() -> None:
+            return None
+
+        task = asyncio.create_task(finish_quietly())
+
+        async def set_later() -> None:
+            await asyncio.sleep(0.01)
+            event.set()
+
+        asyncio.create_task(set_later())
+        result = await runner._wait_for_event_with_timeout(
+            name="t", event=event, timeout=None, task_to_cancel=task
+        )
+        assert result is False
+
 
 class TestStuckSlotsRelease:
     async def test_release_calls_concurrency_manager(
@@ -783,6 +940,32 @@ class TestProgressReporting:
 
 
 class TestSeamlessMode:
+    async def test_router_phase_state_waits_for_detached_return_drain(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        r = make_runner(cfg(seamless=True), conv_src, pub, router, conc, cancel, cb)
+        r._router_phase_started = True
+        pending_wait = MagicMock()
+        pending_wait.done.return_value = False
+        r._return_wait_task = pending_wait
+
+        r._detach_orchestrator_and_cleanup(MagicMock())
+
+        router.end_phase.assert_not_called()
+
+        completed_wait = MagicMock()
+        completed_wait.cancelled.return_value = False
+        completed_wait.exception.return_value = None
+        r._on_return_wait_complete(completed_wait)
+
+        router.end_phase.assert_called_once_with(CreditPhase.PROFILING, None)
+
     async def test_returns_early_for_non_final_phase(
         self,
         conv_src: MagicMock,
@@ -1021,6 +1204,68 @@ class TestFixedScheduleConfigCorrection:
 
         # Config should remain unchanged for USER_CENTRIC_RATE
         assert r._config.total_expected_requests == 100
+
+    async def test_sessions_from_dataset_resolves_to_conversation_count(
+        self,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """``sessions: all`` targets every loaded conversation, not the turn count."""
+        config = cfg(reqs=None).model_copy(update={"sessions_from_dataset": True})
+
+        conv_src = MagicMock()
+        conv_src.dataset_metadata = make_dataset_metadata(
+            [("c1", 2), ("c2", 2), ("c3", 1)]
+        )
+
+        r = make_runner(config, conv_src, pub, router, conc, cancel, cb)
+
+        assert r._config.expected_num_sessions == 3
+        assert r._config.total_expected_requests is None
+        conv_src.start_full_pass.assert_called_once_with()
+
+    async def test_sessions_from_dataset_counts_only_root_conversations(
+        self,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """DAG children run inside their root's session, so only roots count."""
+        config = cfg(reqs=None).model_copy(update={"sessions_from_dataset": True})
+        metadata = make_dataset_metadata(
+            [("root", 1), ("branch_a", 2), ("branch_b", 2)]
+        )
+        for child in metadata.conversations[1:]:
+            child.is_root = False
+
+        conv_src = MagicMock()
+        conv_src.dataset_metadata = metadata
+
+        r = make_runner(config, conv_src, pub, router, conc, cancel, cb)
+
+        assert r._config.expected_num_sessions == 1
+
+    async def test_sessions_from_dataset_without_metadata_leaves_config(
+        self,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        config = cfg(reqs=None).model_copy(update={"sessions_from_dataset": True})
+
+        conv_src = MagicMock()
+        conv_src.dataset_metadata = None
+
+        r = make_runner(config, conv_src, pub, router, conc, cancel, cb)
+
+        assert r._config.expected_num_sessions is None
 
     async def test_fixed_schedule_filtered_dataset_scenario(
         self,
@@ -1264,3 +1509,469 @@ class TestWarmupProgressHeartbeat:
                 r, pub, [0, 11, 22, 33], stop_after_publishes=3
             )
         info_mock.assert_not_called()
+
+
+class TestWarmupServerMetricsFlushBarrier:
+    async def test_warmup_waits_for_flush_before_phase_complete(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        events: list[object] = []
+
+        async def record_sleep(delay: float) -> None:
+            events.append(("flush", delay))
+
+        async def record_phase_complete(*args, **kwargs) -> None:
+            events.append("phase_complete")
+
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        pub.server_metrics_runtime_active = True
+        pub.server_metrics_collector_count = 1
+
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        pub.publish_phase_complete = AsyncMock(side_effect=record_phase_complete)
+        runner._lifecycle.start()
+        runner._lifecycle.mark_sending_complete(timeout_triggered=False)
+        runner._progress.all_credits_returned_event.set()
+
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 1.25
+        try:
+            with patch(
+                "aiperf.timing.phase.runner.asyncio.sleep",
+                side_effect=record_sleep,
+            ):
+                await runner._wait_for_returning_complete(phase_id="phase-warmup")
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+
+        assert events[0][0] == "flush"
+        assert events[0][1] == pytest.approx(1.25, abs=0.05)
+        assert "phase_complete" in events
+        assert events.index("phase_complete") > 0
+
+    async def test_profiling_skips_warmup_flush_barrier(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        events: list[object] = []
+
+        async def record_sleep(delay: float) -> None:
+            events.append(("flush", delay))
+
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        runner = make_runner(
+            cfg(phase=CreditPhase.PROFILING),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        runner._lifecycle.start()
+        runner._lifecycle.mark_sending_complete(timeout_triggered=False)
+        runner._progress.all_credits_returned_event.set()
+
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 1.25
+        try:
+            with patch(
+                "aiperf.timing.phase.runner.asyncio.sleep",
+                side_effect=record_sleep,
+            ):
+                await runner._wait_for_returning_complete(phase_id="phase-profile")
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+
+        assert events == []
+        pub.publish_phase_complete.assert_awaited_once()
+
+    async def test_warmup_waits_for_boundary_ready_after_phase_complete(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        events: list[str] = []
+
+        async def record_phase_complete(*args, **kwargs) -> None:
+            events.append("phase_complete")
+
+        async def record_ready(timeout: float, cancel_event=None) -> bool:
+            events.append("boundary_ready_wait")
+            return True
+
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        pub.server_metrics_runtime_active = True
+        pub.server_metrics_collector_count = 1
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        pub.publish_phase_complete = AsyncMock(side_effect=record_phase_complete)
+        pub.wait_for_warmup_boundary_ready = AsyncMock(side_effect=record_ready)
+        runner._lifecycle.start()
+        runner._lifecycle.mark_sending_complete(timeout_triggered=False)
+        runner._progress.all_credits_returned_event.set()
+
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 0.0
+        try:
+            await runner._wait_for_returning_complete(phase_id="phase-warmup")
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+
+        assert events == ["phase_complete", "boundary_ready_wait"]
+        pub.clear_warmup_boundary_ready.assert_called()
+
+    async def test_warmup_boundary_ready_timeout_aborts_before_profiling(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """Missing drain ack must fail the warmup phase, not soft-continue."""
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        pub.server_metrics_runtime_active = True
+        pub.server_metrics_collector_count = 2
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        pub.publish_phase_complete = AsyncMock()
+        pub.wait_for_warmup_boundary_ready = AsyncMock(return_value=False)
+        runner._lifecycle.start()
+        runner._lifecycle.mark_sending_complete(timeout_triggered=False)
+        runner._progress.all_credits_returned_event.set()
+
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        original_scrape = Environment.SERVER_METRICS.SCRAPE_TIMEOUT
+        original_override = Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 0.2
+        Environment.SERVER_METRICS.SCRAPE_TIMEOUT = 8.0
+        Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = None
+        try:
+            with pytest.raises(TimeoutError, match="warmup boundary ready"):
+                await runner._wait_for_returning_complete(phase_id="phase-warmup")
+            # flush(0.2) + scrape(8) * (runtime_count 2 + 2) + 5 = 37.2
+            pub.wait_for_warmup_boundary_ready.assert_awaited_once_with(
+                37.2, cancel_event=runner._cancel_event
+            )
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+            Environment.SERVER_METRICS.SCRAPE_TIMEOUT = original_scrape
+            Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = original_override
+
+    async def test_cancel_during_boundary_wait_leaves_via_cancel_path(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """cancel() during the ack wait must not surface as a boundary TimeoutError."""
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        pub.server_metrics_runtime_active = True
+        pub.server_metrics_collector_count = 2
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        pub.publish_phase_complete = AsyncMock()
+
+        async def wait_then_cancel(timeout: float, cancel_event=None) -> bool:
+            asyncio.get_running_loop().call_soon(runner.cancel)
+            await asyncio.wait_for(cancel_event.wait(), timeout=5.0)
+            return False
+
+        pub.wait_for_warmup_boundary_ready = AsyncMock(side_effect=wait_then_cancel)
+        runner._lifecycle.start()
+        runner._lifecycle.mark_sending_complete(timeout_triggered=False)
+        runner._progress.all_credits_returned_event.set()
+
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        original_scrape = Environment.SERVER_METRICS.SCRAPE_TIMEOUT
+        original_override = Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 0.2
+        Environment.SERVER_METRICS.SCRAPE_TIMEOUT = 8.0
+        Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = None
+        try:
+            await runner._publish_phase_complete_with_server_metrics_gate(
+                runner._create_final_stats()
+            )
+            assert runner._was_cancelled
+            pub.wait_for_warmup_boundary_ready.assert_awaited_once()
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+            Environment.SERVER_METRICS.SCRAPE_TIMEOUT = original_scrape
+            Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = original_override
+
+    async def test_warmup_skips_boundary_wait_when_runtime_inactive(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """No reachable collectors: skip flush/ack (restore main exit-0 path)."""
+        events: list[object] = []
+
+        async def record_sleep(delay: float) -> None:
+            events.append(("flush", delay))
+
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        # Static config still enabled (Frank's repro), but runtime inactive.
+        run.cfg.server_metrics.enabled = True
+        pub.server_metrics_runtime_active = False
+        pub.server_metrics_collector_count = 0
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        pub.publish_phase_complete = AsyncMock()
+        pub.wait_for_warmup_boundary_ready = AsyncMock(return_value=False)
+        runner._lifecycle.start()
+        runner._lifecycle.mark_sending_complete(timeout_triggered=False)
+        runner._progress.all_credits_returned_event.set()
+
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 1.25
+        try:
+            with patch(
+                "aiperf.timing.phase.runner.asyncio.sleep",
+                side_effect=record_sleep,
+            ):
+                await runner._wait_for_returning_complete(phase_id="phase-warmup")
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+
+        assert events == []
+        pub.wait_for_warmup_boundary_ready.assert_not_awaited()
+        pub.publish_phase_complete.assert_awaited_once()
+
+    async def test_warmup_boundary_timeout_uses_runtime_collector_count(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """Budget uses reachable collector count, not cfg.server_metrics.urls."""
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        run.cfg.server_metrics.urls = []  # common path: endpoints from endpoint.urls
+        pub.server_metrics_runtime_active = True
+        pub.server_metrics_collector_count = 3
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        original_scrape = Environment.SERVER_METRICS.SCRAPE_TIMEOUT
+        original_override = Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 0.2
+        Environment.SERVER_METRICS.SCRAPE_TIMEOUT = 8.0
+        Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = None
+        try:
+            # flush(0.2) + scrape(8) * (3 + 2) + 5 = 45.2
+            assert runner._server_metrics_warmup_boundary_ready_timeout() == 45.2
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+            Environment.SERVER_METRICS.SCRAPE_TIMEOUT = original_scrape
+            Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = original_override
+
+    async def test_warmup_boundary_timeout_env_override(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """AIPERF_SERVER_METRICS_WARMUP_BOUNDARY_TIMEOUT replaces the derived budget."""
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        pub.server_metrics_runtime_active = True
+        pub.server_metrics_collector_count = 10
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        original_override = Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT
+        Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = 12.5
+        try:
+            assert runner._server_metrics_warmup_boundary_ready_timeout() == 12.5
+        finally:
+            Environment.SERVER_METRICS.WARMUP_BOUNDARY_TIMEOUT = original_override
+
+    async def test_warmup_to_seamless_profiling_awaits_return_and_flush(
+        self,
+        conv_src: MagicMock,
+        pub: MagicMock,
+        router: MagicMock,
+        conc: MagicMock,
+        cancel: MagicMock,
+        cb: MagicMock,
+    ) -> None:
+        """Warmup must not detach its return wait when the next phase is seamless."""
+        run = make_run_from_cli(
+            CLIConfig(
+                model_names=["test-model"],
+                endpoint_type=EndpointType.CHAT,
+                urls=["http://localhost:8000/v1/chat"],
+            )
+        )
+        run.cfg.server_metrics.enabled = True
+        runner = make_runner(
+            cfg(phase=CreditPhase.WARMUP, reqs=1, rate=100.0, grace=0.05),
+            conv_src,
+            pub,
+            router,
+            conc,
+            cancel,
+            cb,
+            run=run,
+        )
+        strategy = MockStrategy()
+
+        original_flush = Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD
+        Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = 0.0
+        try:
+            with (
+                patch.object(runner, "_create_rampers", MagicMock()),
+                patch.object(runner, "_wait_for_sending_complete", AsyncMock()),
+                patch.object(
+                    runner, "_wait_for_returning_complete", AsyncMock()
+                ) as wait_returning,
+            ):
+                await runner._run_strategy(
+                    strategy, is_final_phase=False, seamless_to_next=True
+                )
+        finally:
+            Environment.SERVER_METRICS.COLLECTION_FLUSH_PERIOD = original_flush
+
+        wait_returning.assert_awaited_once()
+        assert runner.return_wait_task is None

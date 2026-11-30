@@ -23,6 +23,7 @@ from aiperf_mock_server import MockServerConfig
 from aiperf_mock_server import serve as aiperf_mock_server_serve
 
 from aiperf.common.logging import AIPerfLogger
+from tests.harness.ci_shard import ci_shard_from_env, select_ci_shard
 from tests.harness.subprocess import _new_process_group_kwargs
 from tests.harness.utils import (
     AIPerfCLI,
@@ -147,6 +148,31 @@ def setup_integration_tokenizer():
     os.environ.pop("TRANSFORMERS_OFFLINE", None)
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Validate the CI shard settings before any test is collected.
+
+    This runs in the xdist controller before workers start, so a bad
+    AIPERF_SHARD_INDEX / AIPERF_SHARD_TOTAL fails with a clear usage error
+    (raised inside a worker it only surfaces as an xdist INTERNALERROR).
+    """
+    ci_shard_from_env(os.environ)
+
+
+def _apply_ci_shard(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep only this CI shard's tests when AIPERF_SHARD_TOTAL > 1 (no-op when unset).
+
+    Round-robin over the deterministic collection order (before marker
+    deselection), so every xdist worker computes the same subset.
+    """
+    index, total = ci_shard_from_env(os.environ)
+    if total <= 1:
+        return
+    keep, drop = select_ci_shard(items, index, total)
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep
+
+
 def pytest_collection_modifyitems(config, items):
     """Auto-retry integration tests on Windows to absorb parallel-race flakes.
 
@@ -158,6 +184,7 @@ def pytest_collection_modifyitems(config, items):
     fail only in parallel. Retry up to 2 times to mask that residual
     contention. Linux runs are unaffected (no marker added there).
     """
+    _apply_ci_shard(config, items)
     if sys.platform != "win32":
         return
     flaky = pytest.mark.flaky(reruns=2, reruns_delay=5)
@@ -474,7 +501,12 @@ async def aiperf_runner(
                     _killpg(process, signal.SIGKILL)
                     stdout = ""
                     stderr = ""
-            raise RuntimeError(f"AIPerf timed out after {timeout}s") from e
+            diagnostics = ""
+            if stdout:
+                diagnostics += f"\nSTDOUT:\n{stdout}"
+            if stderr:
+                diagnostics += f"\nSTDERR:\n{stderr}"
+            raise RuntimeError(f"AIPerf timed out after {timeout}s{diagnostics}") from e
 
         return AIPerfRunnerResult(
             exit_code=process.returncode or 0,
@@ -597,7 +629,23 @@ class AIPerfSignalCLI:
             if process.returncode is None:
                 process.send_signal(signal.SIGINT)
 
-                # Wait for graceful shutdown
+                # Drain both pipes while waiting for graceful shutdown.
+                # Without draining, shutdown output (results table, file paths,
+                # log lines) can fill the OS pipe buffer and block the process,
+                # causing it to hang until the 30s timeout fires SIGKILL before
+                # the JSON export is written.
+                async def _drain(stream: asyncio.StreamReader) -> None:
+                    while True:
+                        chunk = await stream.read(4096)
+                        if not chunk:
+                            break
+
+                drain_task = asyncio.ensure_future(
+                    asyncio.gather(
+                        _drain(process.stdout),
+                        _drain(process.stderr),
+                    )
+                )
                 try:
                     await asyncio.wait_for(process.wait(), timeout=30.0)
                 except TimeoutError:
@@ -606,6 +654,8 @@ class AIPerfSignalCLI:
                     )
                     _killpg(process, signal.SIGKILL)
                     await process.wait()
+                finally:
+                    drain_task.cancel()
 
         except asyncio.CancelledError:
             _killpg(process, signal.SIGKILL)

@@ -6,34 +6,25 @@ import multiprocessing
 import time
 from typing import TYPE_CHECKING
 
-from pydantic import Field
+import orjson
 
 from aiperf.common.base_component_service import BaseComponentService
-from aiperf.common.constants import NANOS_PER_SECOND
-from aiperf.common.enums import MessageType, WorkerStatus
+from aiperf.common.enums import CommandType, MessageType, WorkerStatus
 from aiperf.common.environment import Environment
 from aiperf.common.hooks import background_task, on_message, on_start
-from aiperf.common.messages import SpawnWorkersCommand, WorkerHealthMessage
-from aiperf.common.messages.worker_messages import WorkerStatusSummaryMessage
-from aiperf.common.models.progress_models import WorkerStats
+from aiperf.common.messages import WorkerHealthMessage
+from aiperf.common.models import WorkerSessionStats
 from aiperf.plugin.enums import ServiceType
+from aiperf.workers.session_manager import IDLE_SESSION_SECONDS
+from aiperf.workers.worker_group_state import (
+    WorkerStatusInfo,
+    build_worker_status_summary,
+    mark_stale_workers,
+    update_worker_status,
+)
 
 if TYPE_CHECKING:
     from aiperf.config.resolution.plan import BenchmarkRun
-
-
-class WorkerStatusInfo(WorkerStats):
-    """Information about a worker's status."""
-
-    worker_id: str = Field(..., description="The ID of the worker")
-    last_error_ns: int | None = Field(
-        default=None,
-        description="The last time the worker had an error",
-    )
-    last_high_load_ns: int | None = Field(
-        default=None,
-        description="The last time the worker was in high load",
-    )
 
 
 class WorkerManager(BaseComponentService):
@@ -73,7 +64,9 @@ class WorkerManager(BaseComponentService):
                 ),
             )
             self.debug(
-                lambda: f"Auto-setting max workers to {self.max_workers} due to no max workers specified."
+                lambda: (
+                    f"Auto-setting max workers to {self.max_workers} due to no max workers specified."
+                )
             )
 
         # Cap the worker count to the max concurrency, but only if the user is in concurrency mode.
@@ -113,13 +106,9 @@ class WorkerManager(BaseComponentService):
         """Start worker manager-specific components."""
         self.debug("WorkerManager starting")
 
-        await self.send_command_and_wait_for_response(
-            SpawnWorkersCommand(
-                service_id=self.service_id,
-                num_workers=self.initial_workers,
-                # Target the system controller directly to avoid broadcasting to all services.
-                target_service_type=ServiceType.SYSTEM_CONTROLLER,
-            )
+        await self.send_command_to_controller(
+            CommandType.SPAWN_WORKERS,
+            payload=orjson.dumps({"num_workers": self.initial_workers}),
         )
         self.debug("WorkerManager started")
 
@@ -142,56 +131,71 @@ class WorkerManager(BaseComponentService):
         self, info: WorkerStatusInfo, message: WorkerHealthMessage
     ) -> None:
         """Check the status of a worker."""
-        info.last_update_ns = time.time_ns()
-        # Error Status
-        if message.task_stats.failed > info.task_stats.failed:
-            info.last_error_ns = time.time_ns()
-            info.status = WorkerStatus.ERROR
-        elif (time.time_ns() - (info.last_error_ns or 0)) / NANOS_PER_SECOND < Environment.WORKER.ERROR_RECOVERY_TIME:  # fmt: skip
-            info.status = WorkerStatus.ERROR
-
-        # High Load Status
-        elif message.health.cpu_usage > Environment.WORKER.HIGH_LOAD_CPU_USAGE:
-            info.last_high_load_ns = time.time_ns()
-            self.warning(
-                f"CPU usage for {message.service_id} is {round(message.health.cpu_usage)}%. AIPerf results may be inaccurate."
-            )
-            info.status = WorkerStatus.HIGH_LOAD
-        elif (time.time_ns() - (info.last_high_load_ns or 0)) / NANOS_PER_SECOND < Environment.WORKER.HIGH_LOAD_RECOVERY_TIME:  # fmt: skip
-            info.status = WorkerStatus.HIGH_LOAD
-
-        # Idle Status
-        elif message.task_stats.total == 0 or message.task_stats.in_progress == 0:
-            info.status = WorkerStatus.IDLE
-
-        # Healthy Status
-        else:
-            info.status = WorkerStatus.HEALTHY
-
-        info.health = message.health
-        info.task_stats = message.task_stats
+        update_worker_status(info, message, warning=self.warning)
 
     @background_task(immediate=False, interval=Environment.WORKER.CHECK_INTERVAL)
     async def _worker_status_loop(self) -> None:
         """Check the status of all workers."""
         self.debug("Checking worker status")
-
-        for _, info in self.worker_infos.items():
-            if (time.time_ns() - (info.last_update_ns or 0)) / NANOS_PER_SECOND > Environment.WORKER.STALE_TIME:  # fmt: skip
-                info.status = WorkerStatus.STALE
+        mark_stale_workers(self.worker_infos)
 
     @background_task(
         immediate=False, interval=Environment.WORKER.STATUS_SUMMARY_INTERVAL
     )
     async def _worker_summary_loop(self) -> None:
         """Generate a summary of the worker status."""
-        summary = WorkerStatusSummaryMessage(
-            service_id=self.service_id,
-            worker_statuses={
-                worker_id: info.status for worker_id, info in self.worker_infos.items()
-            },
+        await self.publish(
+            build_worker_status_summary(
+                service_id=self.service_id, worker_infos=self.worker_infos
+            )
         )
-        await self.publish(summary)
+
+    @background_task(
+        immediate=False, interval=Environment.WORKER.MEMORY_REPORT_INTERVAL
+    )
+    async def _worker_memory_report_loop(self) -> None:
+        """Log one line on worker memory, so a worker that runs out of it is explained."""
+        if self.worker_infos:
+            self.info(self._worker_memory_summary())
+
+    def _worker_memory_summary(self) -> str:
+        # A worker that died (e.g. OOM-killed) stays in worker_infos as STALE with its
+        # last health report; counting it would inflate the totals for the rest of the run.
+        infos = [
+            i for i in self.worker_infos.values() if i.status != WorkerStatus.STALE
+        ]
+        stale = len(self.worker_infos) - len(infos)
+        stale_note = f" ({stale} stale, not counted)" if stale else ""
+        if not infos:
+            return f"Worker memory: 0 live workers{stale_note}"
+        biggest = max(infos, key=lambda i: i.health.memory_usage)
+        reported = [i.session_stats for i in infos if i.session_stats is not None]
+        total = WorkerSessionStats(
+            **{
+                name: sum(getattr(s, name) for s in reported)
+                for name in WorkerSessionStats.model_fields
+            }
+        )
+        return (
+            f"Worker memory: {len(infos)} workers{stale_note}, RSS {_gib(sum(i.health.memory_usage for i in infos))} "
+            f"total, largest {_gib(biggest.health.memory_usage)} ({biggest.worker_id}). "
+            f"Session caches: {total.sessions} sessions ({total.pinned_sessions} pinned for "
+            f"FORK children, {total.pending_fork_sessions} of them past their last turn; "
+            f"{total.idle_sessions} idle > {IDLE_SESSION_SECONDS:.0f} s), "
+            f"{total.conversations} conversations with ~{_mchars(total.conversation_chars)} "
+            f"of prompt text, ~{_mchars(total.response_chars)} of responses "
+            "(character counts, not memory)"
+        )
+
+
+def _gib(n: int) -> str:
+    return f"{n / 2**30:.2f} GiB"
+
+
+def _mchars(n: int) -> str:
+    """Characters in millions. Python's in-memory size of the same content
+    (str objects, raw_messages dicts and lists) is several times larger."""
+    return f"{n / 1e6:.1f}M chars"
 
 
 def main() -> None:

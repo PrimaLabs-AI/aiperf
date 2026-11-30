@@ -1,17 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Strategy + convergence + search-planner construction for cli_runner.
+"""Strategy + convergence construction for cli_runner.
 
 The functions here translate a fully-validated :class:`BenchmarkPlan` into
-the three runtime objects that drive multi-run execution:
+the runtime objects that drive multi-run execution:
 
 * :func:`build_strategy` - per-cell execution strategy (fixed-trials or
   adaptive convergence) used by ``MultiRunOrchestrator`` to decide when a
   variation's trial loop has run enough trials.
 * :func:`_build_convergence_criterion` - the criterion the adaptive
   strategy consults each trial (plugin-dispatched).
-* :func:`_build_search_planner` - the outer-loop planner for adaptive
-  search sweeps (plugin-dispatched, returns ``None`` outside adaptive search).
+
+The outer-loop adaptive search planner is built by
+:func:`aiperf.orchestrator.search_planner.build_search_planner`, which owns
+that dispatch outright; nothing here wraps or re-exports it.
 
 :func:`validate_convergence_config` rejects plan configurations the
 multi-run path can't honor before any setup work begins.
@@ -19,24 +21,17 @@ multi-run path can't honor before any setup work begins.
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from aiperf.common.aiperf_logger import AIPerfLogger
-    from aiperf.config import BenchmarkPlan
+    from aiperf.config import BenchmarkConfig, BenchmarkPlan
     from aiperf.orchestrator.convergence.base import ConvergenceCriterion
-    from aiperf.orchestrator.search_planner.base import SearchPlanner
     from aiperf.orchestrator.strategies import ExecutionStrategy
-
-logger = logging.getLogger(__name__)
 
 
 def validate_convergence_config(plan: BenchmarkPlan) -> None:
     """Raise ValueError for invalid adaptive/convergence plan configurations."""
-    from aiperf.common.enums import ExportLevel
-    from aiperf.plugin.enums import ConvergenceCriterionType
-
     if not plan.use_adaptive:
         return
     if plan.trials <= 1:
@@ -44,16 +39,26 @@ def validate_convergence_config(plan: BenchmarkPlan) -> None:
             "--convergence-metric requires --num-profile-runs > 1. "
             "Set --num-profile-runs to at least 2 to enable adaptive convergence."
         )
+    for index, config in enumerate(plan.configs, start=1):
+        validate_convergence_export(plan, config, label=f"benchmark config {index}")
+
+
+def validate_convergence_export(
+    plan: BenchmarkPlan, config: BenchmarkConfig, *, label: str
+) -> None:
+    """Reject summary-only exports when distribution convergence needs request data."""
+    from aiperf.common.enums import ExportLevel
+    from aiperf.plugin.enums import ConvergenceCriterionType
+
     convergence = plan.multi_run.convergence
-    assert convergence is not None  # use_adaptive guards this
-    if (
-        convergence.mode == ConvergenceCriterionType.DISTRIBUTION
-        and plan.export_level == ExportLevel.SUMMARY
-    ):
+    if convergence is None or convergence.mode != ConvergenceCriterionType.DISTRIBUTION:
+        return
+    if config.artifacts.export_level == ExportLevel.SUMMARY:
         raise ValueError(
             "--convergence-mode distribution requires per-request JSONL data, "
-            "but --export-level is set to 'summary'. "
-            "Use --export-level records or --export-level raw."
+            f"but {label} has export level 'summary'. "
+            "Enable benchmark.artifacts.records: [jsonl] for this config "
+            "(CLI: --export-level records or --export-level raw)."
         )
 
 
@@ -116,54 +121,3 @@ def _build_convergence_criterion(plan: BenchmarkPlan) -> ConvergenceCriterion:
         PluginType.CONVERGENCE_CRITERION, str(convergence.mode)
     )
     return criterion_cls.from_plan(plan)
-
-
-def _build_search_planner(plan: BenchmarkPlan) -> SearchPlanner | None:
-    """Build the outer-loop SearchPlanner for adaptive search.
-
-    Returns None when ``plan.is_adaptive_search`` is False. Dispatches via the
-    plugin registry so third-party planners (registered in plugins.yaml under
-    the `search_planner` category) are reachable through the same code path
-    as the built-in `bayesian` planner.
-
-    When 2+ SLO tiers are configured (via ``--search-sla-tier``), the
-    ``MultiTierPlanner`` is instantiated instead of the single-tier planner.
-    Single-tier behavior (no ``--search-sla-tier``) remains unchanged.
-
-    The planner class is responsible for raising a clear ImportError if an
-    explicitly requested optional sampler is unavailable.
-    """
-    from aiperf.config.sweep import AdaptiveSearchSweep
-
-    if not isinstance(plan.sweep, AdaptiveSearchSweep):
-        return None
-
-    cfg = plan.sweep
-
-    # Multi-tier override: when 2+ tiers are configured, activate the
-    # MultiTierPlanner regardless of the underlying planner selection.
-    # Single-tier behavior is preserved: existing planners run unmodified.
-    if len(cfg.sla_tiers) >= 2:
-        from aiperf.orchestrator.search_planner.multi_tier_planner import (
-            MultiTierPlanner,
-        )
-        from aiperf.plugin.enums import SearchPlannerType
-
-        # The search style's *algorithm* is not used by multi-tier (it runs its
-        # own bracket/bisection); warn so the user isn't surprised. The style's
-        # precision and warmup settings ARE still applied.
-        if cfg.planner != SearchPlannerType.SMOOTH_ISOTONIC:
-            logger.warning(
-                "The search algorithm for --search-style %s is not used when "
-                "--search-sla-tier is active; multi-tier uses its own "
-                "bracket/bisection method. The style's precision and warmup "
-                "settings still apply.",
-                cfg.planner,
-            )
-        return MultiTierPlanner(plan.configs[0], cfg, cfg.sla_tiers)
-
-    from aiperf.plugin import plugins
-    from aiperf.plugin.enums import PluginType
-
-    planner_cls = plugins.get_class(PluginType.SEARCH_PLANNER, str(cfg.planner))
-    return planner_cls(plan.configs[0], cfg)

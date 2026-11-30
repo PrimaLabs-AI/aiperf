@@ -4,6 +4,7 @@
 import json
 import tempfile
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -70,6 +71,11 @@ def mock_results(sample_records):
         @property
         def was_cancelled(self):
             return False
+
+        # Mirrors ProfileResults: a complete run reports is_complete=True and
+        # no reason. Tests that need a degraded run override these.
+        is_complete: bool | None = True
+        incomplete_reason: str | None = None
 
         @property
         def error_summary(self):
@@ -211,6 +217,8 @@ class TestMetricsJsonExporter:
                 self.metrics = recs
                 self.start_ns = None
                 self.end_ns = None
+                self.is_complete = True
+                self.incomplete_reason = None
 
             @property
             def records(self):
@@ -244,7 +252,7 @@ class TestMetricsJsonExporter:
 
         # Schema bump landed
         assert raw["schema_version"] == JsonExportData.SCHEMA_VERSION
-        assert JsonExportData.SCHEMA_VERSION == "1.4"
+        assert JsonExportData.SCHEMA_VERSION == "1.7"
 
         # Record metric: count and sum are present
         assert raw["request_latency"]["count"] == 100
@@ -298,7 +306,6 @@ class TestMetricsJsonExporter:
             expected_file = output_dir / OutputDefaults.PROFILE_EXPORT_AIPERF_JSON_FILE
             data = JsonExportData.model_validate_json(expected_file.read_text())
 
-            assert data.schema_version == "1.4"
             assert data.run_info is not None
             assert data.run_info.benchmark_id == "abc123"
             assert data.run_info.sweep_id == "sweep-uuid-xyz"
@@ -329,6 +336,36 @@ class TestMetricsJsonExporter:
             expected_file = output_dir / OutputDefaults.PROFILE_EXPORT_AIPERF_JSON_FILE
             raw = json.loads(expected_file.read_text())
             assert "run_info" not in raw
+
+    @pytest.mark.asyncio
+    async def test_degradation_is_recorded_in_the_json_artifact(
+        self, mock_results: Any, mock_cfg: CLIConfig
+    ) -> None:
+        """A stall-degraded run must be detectable by tooling, not just by eye.
+
+        The console banner is for humans; without these fields a machine
+        consumer cannot tell a degraded export from a clean one.
+        """
+        mock_results.is_complete = False
+        mock_results.incomplete_reason = "record stall: 40 of 100 records"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            mock_cfg.artifact_directory = output_dir
+            exporter = MetricsJsonExporter(
+                make_exporter_config(
+                    results=mock_results, cli_config=mock_cfg, telemetry_results=None
+                )
+            )
+            await exporter.export()
+
+            raw = json.loads(
+                (
+                    output_dir / OutputDefaults.PROFILE_EXPORT_AIPERF_JSON_FILE
+                ).read_text()
+            )
+            assert raw["is_complete"] is False
+            assert raw["incomplete_reason"] == "record stall: 40 of 100 records"
 
     def test_metrics_json_exporter_inherits_from_base(self, mock_cfg):
         """Verify MetricsJsonExporter inherits from MetricsBaseExporter."""
@@ -1012,6 +1049,8 @@ class TestMetricsJsonExporterWarmupMetrics:
             start_ns = None
             end_ns = None
             was_cancelled = False
+            is_complete = True
+            incomplete_reason = None
             error_summary = []
             branch_stats = None
 
@@ -1054,3 +1093,36 @@ class TestMetricsJsonExporterWarmupMetrics:
                 data = json.load(f)
 
         assert "warmup_metrics" not in data
+
+
+class TestMetricsJsonExporterTruncationCounts:
+    async def _export(self, mock_results, mock_cfg) -> dict:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            mock_cfg.artifact_directory = output_dir
+            exporter = MetricsJsonExporter(
+                make_exporter_config(
+                    results=mock_results, cli_config=mock_cfg, telemetry_results=None
+                )
+            )
+            await exporter.export()
+            with open(output_dir / OutputDefaults.PROFILE_EXPORT_AIPERF_JSON_FILE) as f:
+                return json.load(f)
+
+    @pytest.mark.asyncio
+    async def test_json_export_includes_truncation_counts_when_set(
+        self, mock_results, mock_cfg
+    ):
+        mock_results.conversations_ended_on_truncation = 0
+        mock_results.turns_skipped_on_truncation = 0
+        data = await self._export(mock_results, mock_cfg)
+        assert data["conversations_ended_on_truncation"] == 0
+        assert data["turns_skipped_on_truncation"] == 0
+
+    @pytest.mark.asyncio
+    async def test_json_export_omits_truncation_counts_when_option_off(
+        self, mock_results, mock_cfg
+    ):
+        data = await self._export(mock_results, mock_cfg)
+        assert "conversations_ended_on_truncation" not in data
+        assert "turns_skipped_on_truncation" not in data

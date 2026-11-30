@@ -179,6 +179,179 @@ class TestPlotGenerator:
         assert "Time to First Token" in fig.layout.xaxis.title.text
         assert "Inter Token Latency" in fig.layout.yaxis.title.text
 
+    def test_scatter_line_connects_all_points_in_concurrency_groups(
+        self, plot_generator: PlotGenerator
+    ) -> None:
+        """Test non-Pareto scatter_line plots connect every point in a group."""
+        df = pd.DataFrame(
+            {
+                "model": ["model-a", "model-b", "model-c", "model-d", "model-e"],
+                "concurrency": [50, 50, 50, 50, 50],
+                "time_to_first_token": [52000, 6000, 18000, 34000, 44000],
+                "request_throughput": [25, 123, 88, 61, 42],
+            }
+        )
+
+        fig = plot_generator.create_scatter_line_plot(
+            df=df,
+            x_metric="time_to_first_token",
+            y_metric="request_throughput",
+            label_by="model",
+            group_by="concurrency",
+        )
+
+        main_trace = fig.data[1]
+        assert main_trace.mode == "lines+markers+text"
+        assert main_trace.name == "50"
+        assert list(main_trace.x) == [6000, 18000, 34000, 44000, 52000]
+        assert list(main_trace.y) == [123, 88, 61, 42, 25]
+
+    def test_configured_concurrency_groups_use_clean_legend_names(
+        self, plot_generator: PlotGenerator
+    ) -> None:
+        """Test labels and groups stay distinct for custom multi-run plots."""
+        df = pd.DataFrame(
+            {
+                "model": ["model-a", "model-b"] * 3,
+                "concurrency": [1, 1, 10, 10, 50, 50],
+                "request_latency": [9000, 4000, 16000, 5000, 52000, 6000],
+                "output_token_throughput_per_gpu": [3, 7, 16, 56, 25, 123],
+            }
+        )
+
+        fig = plot_generator.create_pareto_plot(
+            df=df,
+            x_metric="request_latency",
+            y_metric="output_token_throughput_per_gpu",
+            label_by="model",
+            group_by="concurrency",
+        )
+
+        legend_traces = [trace for trace in fig.data if trace.showlegend]
+        assert [trace.name for trace in legend_traces] == ["1", "10", "50"]
+        assert [list(trace.text) for trace in legend_traces] == [
+            ["model-b", "model-a"],
+            ["model-b", "model-a"],
+            ["model-b", "model-a"],
+        ]
+
+    def test_pareto_plot_concurrency_groups_only_connect_frontier(
+        self, plot_generator: PlotGenerator
+    ) -> None:
+        """Test concurrency-grouped Pareto plots still connect only frontier points."""
+        df = pd.DataFrame(
+            {
+                "model": ["model-a", "model-b", "model-c", "model-d", "model-e"],
+                "concurrency": [50, 50, 50, 50, 50],
+                "request_latency": [52000, 6000, 18000, 34000, 44000],
+                "output_token_throughput_per_gpu": [25, 80, 123, 61, 42],
+            }
+        )
+
+        fig = plot_generator.create_pareto_plot(
+            df=df,
+            x_metric="request_latency",
+            y_metric="output_token_throughput_per_gpu",
+            label_by="model",
+            group_by="concurrency",
+        )
+
+        main_line_trace = fig.data[1]
+        assert main_line_trace.mode == "lines"
+        assert main_line_trace.name is None
+        assert list(main_line_trace.x) == [6000, 18000]
+        assert list(main_line_trace.y) == [80, 123]
+        assert len(fig.layout.annotations) == 1
+        pareto_note = fig.layout.annotations[0]
+        assert (
+            pareto_note.text
+            == "Lines connect Pareto frontier points only; other points remain markers."
+        )
+        assert pareto_note.y == 0
+        assert pareto_note.yshift == -65
+        assert fig.layout.margin.b >= 120
+
+    def test_pareto_plot_experiment_group_only_connects_frontier(
+        self, plot_generator: PlotGenerator
+    ) -> None:
+        """Test classification-style experiment groups stay true Pareto plots."""
+        df = pd.DataFrame(
+            {
+                "model": ["model-a", "model-b", "model-c", "model-d", "model-e"],
+                "experiment_group": ["concurrency_50"] * 5,
+                "request_latency": [52000, 6000, 18000, 34000, 44000],
+                "output_token_throughput_per_gpu": [25, 80, 123, 61, 42],
+            }
+        )
+
+        fig = plot_generator.create_pareto_plot(
+            df=df,
+            x_metric="request_latency",
+            y_metric="output_token_throughput_per_gpu",
+            label_by="model",
+            group_by="experiment_group",
+        )
+
+        main_line_trace = fig.data[1]
+        assert main_line_trace.mode == "lines"
+        assert list(main_line_trace.x) == [6000, 18000]
+        assert list(main_line_trace.y) == [80, 123]
+
+    def test_pareto_plot_swept_request_rate_only_connects_frontier(
+        self, plot_generator: PlotGenerator
+    ) -> None:
+        """Test other swept groupings also preserve Pareto-frontier connectors."""
+        df = pd.DataFrame(
+            {
+                "model": ["model-a", "model-b", "model-c", "model-d", "model-e"] * 2,
+                "request_rate": [5] * 5 + [25] * 5,
+                "request_latency": [52000, 6000, 18000, 34000, 44000] * 2,
+                "output_token_throughput_per_gpu": [25, 80, 123, 61, 42] * 2,
+            }
+        )
+
+        fig = plot_generator.create_pareto_plot(
+            df=df,
+            x_metric="request_latency",
+            y_metric="output_token_throughput_per_gpu",
+            label_by="model",
+            group_by="request_rate",
+        )
+
+        main_lines = [
+            trace
+            for trace in fig.data
+            if trace.mode == "lines" and not trace.showlegend and trace.line.width == 3
+        ]
+        assert [list(trace.x) for trace in main_lines] == [[6000, 18000], [6000, 18000]]
+        assert [list(trace.y) for trace in main_lines] == [[80, 123], [80, 123]]
+
+    def test_pareto_plot_default_model_groups_only_connect_frontier(
+        self, plot_generator: PlotGenerator
+    ) -> None:
+        """Test default Pareto grouping preserves frontier-only connector lines."""
+        df = pd.DataFrame(
+            {
+                "model": ["model-a"] * 5,
+                "concurrency": [10, 20, 30, 40, 50],
+                "request_latency": [52000, 6000, 18000, 34000, 44000],
+                "output_token_throughput_per_gpu": [25, 80, 123, 61, 42],
+            }
+        )
+
+        fig = plot_generator.create_pareto_plot(
+            df=df,
+            x_metric="request_latency",
+            y_metric="output_token_throughput_per_gpu",
+            label_by="concurrency",
+            group_by="model",
+        )
+
+        main_line_trace = fig.data[1]
+        assert main_line_trace.mode == "lines"
+        assert list(main_line_trace.x) == [6000, 18000]
+        assert list(main_line_trace.y) == [80, 123]
+
     def test_create_time_series_scatter(self, plot_generator, single_run_df):
         """Test time series scatter plot creation."""
         fig = plot_generator.create_time_series_scatter(
@@ -1280,6 +1453,14 @@ class TestGetMetricDirection:
             direction = plot_gen._get_metric_direction("test_throughput")
             assert direction == PlotMetricDirection.HIGHER
 
+    @pytest.mark.parametrize("metric_tag", ["goodput", "image_throughput"])
+    def test_get_metric_direction_rate_metrics_are_higher(self, metric_tag: str):
+        """Pareto plots read the direction off the real registry."""
+        assert (
+            PlotGenerator()._get_metric_direction(metric_tag)
+            == PlotMetricDirection.HIGHER
+        )
+
     def test_get_metric_direction_fallback_to_derived(self):
         """Falls back to DERIVED_METRIC_DIRECTIONS."""
         plot_gen = PlotGenerator()
@@ -1500,6 +1681,14 @@ class TestParetoFrontierOptimization:
             ("HIGHER", "LOWER", [1, 2, 3], [3, 2, 1], [False, False, True]),
             # Edge cases: duplicate x values
             ("LOWER", "HIGHER", [1, 1, 2], [5, 3, 6], [True, False, True]),
+            # Edge cases: duplicate x values, dominated whichever order they arrive in
+            ("HIGHER", "HIGHER", [10, 10], [100, 50], [True, False]),
+            ("HIGHER", "HIGHER", [10, 10], [50, 100], [False, True]),
+            ("HIGHER", "LOWER", [10, 10], [100, 50], [False, True]),
+            ("HIGHER", "LOWER", [10, 10], [50, 100], [True, False]),
+            ("LOWER", "HIGHER", [10, 10], [50, 100], [False, True]),
+            ("LOWER", "LOWER", [10, 10], [100, 50], [False, True]),
+            ("HIGHER", "HIGHER", [10, 10, 20], [100, 50, 200], [False, False, True]),
             # Edge cases: duplicate y values
             ("LOWER", "HIGHER", [1, 2, 3], [5, 5, 5], [True, True, True]),
             # Edge cases: all points on frontier (monotonic increase)

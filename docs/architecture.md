@@ -45,6 +45,43 @@ The System Controller is the central orchestrator that manages the lifecycle and
 - Monitoring the overall progress and health of the benchmarking process
 - Managing error handling, cleanup, and graceful termination of all modules
 
+Result-producing services register their result domains with the System Controller.
+Shutdown begins only after profiling has started and every registered domain has
+either completed or been evicted after a confirmed service failure. This lifecycle
+gate prevents an empty startup barrier from being mistaken for completed results.
+
+When services run as local processes, workers are not required services: they are
+spawned on demand after the core services register, and losing one while others
+can still start is a degraded run rather than a failed one. A worker that fails
+during start-up reports the failure to the System Controller before exiting. One
+that dies without reporting (killed by a signal, or crashing before its comms are
+up) is caught by polling its process until it registers, and counts as failed with
+its exit code after about two seconds, which leaves room for a report. Once
+no spawned worker can still start, the controller cancels the run and surfaces the
+workers' own error, since nothing will ever send a request, instead of waiting out
+the credit router's registration timeout (`AIPERF_SERVICE_START_TIMEOUT`).
+
+Kubernetes result publication is a fail-closed filesystem transaction. Before
+a controller starts benchmark work, and again immediately before export, it
+durably removes any stale ready marker and atomically installs a processing
+marker. After every required artifact is flushed and exported, it atomically
+installs and fsyncs the ready marker before clearing the processing marker. Only
+then does it publish `ResultsExportedMessage` and notify the operator. A crash
+or restarted export before that commit leaves top-level artifacts hidden from
+the results sidecar. Kubernetes sweep aggregation uses
+the same durable ready-marker commit after plotting and scratch-artifact pruning
+finish, so the operator never harvests a partially published aggregate tree.
+
+When the API service is running, it is the last service the controller stops.
+The controller sends `SHUTDOWN` to every other service and waits for them to
+exit, exports and commits the ready marker, then sends the API a
+`BENCHMARK_COMPLETE` command on the control channel and waits (bounded by
+`AIPERF_API_SERVER_COMPLETE_ACK_TIMEOUT`) for its reply. Only then does it send
+the API `SHUTDOWN`, which starts the `AIPERF_API_SERVER_POST_COMPLETE_GRACE`
+listener hold. That reply is the controller's proof that `/api/results` reports
+the terminal status before the listener starts closing. See
+[HTTP API Endpoints](reference/api-endpoints.md#results-lifetime).
+
 ### Dataset Manager
 
 The Dataset Manager handles all aspects of input data management during benchmarking runs.
@@ -55,6 +92,8 @@ The Dataset Manager handles all aspects of input data management during benchmar
 - Writing dataset to memory-mapped files, enabling workers to access data directly without message passing
 - Supporting custom dataset types, such as MoonCake traces, for advanced benchmarking scenarios
 - Managing the lifecycle of datasets, including initialization, iteration, and cleanup
+
+**Remote `--input-file` references.** A `--input-file` of the form `hf://...`, `s3://...`, or `https://...` is parsed into a `RemoteRef` and resolved by the `dataset_source_resolver` plugin registered for its scheme. Resolution runs in two dataset preflight stages: the access stage probes the source, pins one exact version, applies the publisher's `aiperf.json` manifest, and settles fixed-schedule auto-promotion from the first record; the materialize stage, after the endpoint probe, downloads the pinned version into a version-keyed local cache. `DatasetManager` and the composers only ever see a cached local path, so a remote dataset replays exactly like the same file on disk. See [Run a Published Trace](tutorials/remote-datasets.md).
 
 ### Timing Manager
 
@@ -91,6 +130,22 @@ Workers are the processes that send HTTP requests to the inference server and me
 - No coordination between workers
 - Adding more workers increases load capacity and request rates
 
+Workers announce connectivity before dataset initialization. They enter the
+credit routing pool only after their dataset opens, in both local and Kubernetes
+modes. Until then, the router excludes them from stale-worker eviction. Dataset
+opening and page preloading run in a background thread so that initialization
+does not occupy the worker event loop. Existing startup timeouts still bound
+initialization, and heartbeat eviction still applies to dispatchable workers.
+Local workers use the existing dataset status query to recover a notification
+that arrived before they subscribed. They retry after a timeout or an
+unconfigured response until the dataset opens or the worker stops.
+
+Dataset saving streams `inputs.json` and verbatim turn payloads in bounded JSON
+chunks. String escaping also uses bounded chunks, so a single large turn does
+not require a document-sized `orjson.dumps` call that holds Python's global
+interpreter lock. Output formatting, conversation order, and byte offsets stay
+the same.
+
 ### Record Processor
 
 The Record Processor processes and interprets the responses received from the inference server during benchmarking.
@@ -114,18 +169,27 @@ The Records Manager handles the collection, organization, and storage of benchma
 - Supporting the generation of reports and artifacts for performance evaluation
 - Managing the final export of aggregated performance summaries and per-request details
 
+`ProfileResults.completed` counts requests processed for the result's phase
+(successful plus failed), independently of how many metric summaries accumulators
+or analyzers produce. Profiling counts exclude warmup requests, and cancelled
+summaries count the requests processed so far.
+
 #### Record-Type Channels
 
 The Records Manager does not hard-wire one handler per producer. Instead, every typed record carries a `record_type` class attribute and is fanned out through a metadata-driven routing table: each accumulator and stream exporter declares the record types it consumes via `record_types` in `plugins.yaml`, and `_dispatch_record` routes each record by `getattr(record, "record_type")` to all registered handlers. This makes each record type a dedicated channel.
 
-Accuracy benchmarking is one such dedicated channel, joining `metric_records`, `gpu_telemetry`, and `server_metrics`:
+Accuracy benchmarking and GPU telemetry use dedicated Records Manager channels.
+Server metrics use the same plugin metadata to select local consumers, but raw
+Prometheus snapshots remain inside Server Metrics Manager:
 
 | Channel (`record_type`) | Producer | Message | Consumers (`record_types`) |
 |---|---|---|---|
 | `metric_records` | Record Processor (`MetricRecordProcessor`) | `RecordsMessage` | `MetricsAccumulator`, JSONL/OTel stream exporters |
 | `accuracy` | Record Processor (`AccuracyRecordProcessor`) | `RecordsMessage` | `AccuracyAccumulator`, `AccuracyJSONLWriter` |
 | `gpu_telemetry` | GPU Telemetry Manager | `TelemetryRecordsMessage` | `GPUTelemetryAccumulator`, GPU JSONL writer |
-| `server_metrics` | Server Metrics Manager | `ServerMetricsRecordMessage` | `ServerMetricsAccumulator`, server-metrics JSONL writer |
+| `server_metrics` | Server Metrics Manager | None (manager-local callback) | `ServerMetricsAccumulator`, server-metrics JSONL writer, both hosted by Server Metrics Manager |
+
+Live request-metric summaries omit per-timeslice statistics. Per-timeslice request statistics are computed by `MetricsAccumulator.export_results()` for final exports and plots, avoiding unused timeslice calculations during each live update. Live summaries skip sweep curves unless the UI is the interactive dashboard, because the progress log does not use their 14 metrics. Final exports retain those metrics. Every non-dashboard run (including `--api-port` WebSocket and `/metrics` subscribers, and Kubernetes runs, which force `--ui simple`) omits them from live `RealtimeMetricsMessage` payloads. Server-metric time series are independent of this path.
 
 **Two-stage record processing.** The `RecordProcessorService` runs two roles per parsed response (mirroring the accumulator/stream-exporter split on the consumer side): **producers** (`record_processor` category) parse and emit one finished typed record on a declared `record_type` channel — `MetricRecordProcessor` → `MetricRecordsData` (`metric_records`), `AccuracyRecordProcessor` → `AccuracyRecordsData` (`accuracy`) — and **observers** (`record_observer` category, e.g. the raw-record and outputs-json writers) receive a `RecordObserverContext` (the parsed record + all producer outputs keyed by `record_type`) and act without emitting a channel record. Each producer's output carries its own serialized `record_type` discriminator, so the service ships **one generic `RecordsMessage`** per request — `{metadata, records: list[RecordData], error}` — and the `RecordsManager` dispatches each record to its channel handlers by `record.record_type` (no per-type message classes, no type-sniffing). The metric record is the canonical per-request record that drives the phase-completion lockstep, keyed off the message metadata.
 
@@ -159,6 +223,14 @@ The GPU Telemetry Manager collects GPU metrics during benchmarking runs via plug
 - Supporting custom endpoints via `--gpu-telemetry` flag
 - Exporting GPU telemetry alongside benchmark results
 
+Final GPU samples travel on the telemetry PUSH socket while the completion command
+travels on the control channel — separate transports entirely, so the command
+response alone is not an ingest barrier. The GPU Telemetry Manager closes
+record admission and sends a sequenced terminal marker on the telemetry PUSH socket.
+The Records Manager waits until every sequence through that marker has finished
+dispatch before summarizing or finalizing stream exporters. A missing marker or
+sequence fails result finalization closed instead of publishing a partial JSONL file.
+
 ### GPU Power Efficiency Analysis
 
 At the end of each profiling phase, `EnergyEfficiencyAnalyzer` — an `analyzer` plugin — joins GPU telemetry energy/power data with inference token and throughput totals to produce the GPU power-efficiency metric family.
@@ -176,8 +248,10 @@ The Server Metrics Manager collects metrics from Prometheus-compatible endpoints
 **Key Responsibilities:**
 - Collecting metrics from Prometheus-compatible endpoints (inference server application metrics, system metrics, custom metrics)
 - Auto-discovering metrics endpoints from configured inference server URLs (`--url`)
+- Discovering eligible inference-server pods through the Kubernetes API, scoped to the benchmark namespace unless another namespace is explicitly configured
 - Supporting custom Prometheus endpoints via `--server-metrics` flag
 - Parsing any metrics exposed in Prometheus format (gauges, counters, histograms)
+- Owning raw server-metric accumulation and JSONL writes locally; only bounded realtime summaries and the final aggregate cross the message bus
 - Typical metrics collected: inference server KV cache usage, request counts, latencies, batch sizes, model-specific metrics, and server resource metrics
 - Auto-detecting non-Prometheus endpoints (e.g. TRT-LLM serves an iteration-stats JSON array at `/metrics` by default), probing `<base>/prometheus/metrics` once as a fallback, and disabling collection for that endpoint after a single warning if neither path yields parseable Prometheus data — see [Server Metrics Compatibility & auto-disable](server-metrics/server-metrics.md#compatibility--auto-disable)
 - Exporting server metrics alongside benchmark results
@@ -204,6 +278,7 @@ The Timing Manager uses a **credit-based flow control system** to control when r
 **Credit Distribution:**
 - Credits are dispatched to workers via a ROUTER/DEALER pattern (the Timing Manager's sticky ROUTER to each worker's DEALER)
 - Router selects workers based on sticky sessions (multi-turn conversations) or least-loaded worker selection
+- If a registered worker that owns in-flight credits or sticky sessions is lost during an active benchmark, the Timing Manager cancels the phase and records a terminal failure rather than migrating or truncating worker-local state.
 - Credit returns travel back on a dedicated PUSH/PULL fan-in channel: each worker PUSHes its `CreditReturn`/`FirstToken` to the Timing Manager's single PULL, separating the high-volume return path from credit dispatch
 - The return channel carries no ZMQ envelope identity, so the returning worker id travels inside the message
 - No coordination required between workers
@@ -243,19 +318,89 @@ AIPerf uses ZMQ to maintain **measurement accuracy** by decoupling orchestration
 - **Low-overhead messaging**: Credits are routed directly to workers
 - **Asynchronous by design**: No blocking calls between services, ensuring workers spend maximum time on I/O and timing
 - **Efficient transport**: ZMQ is designed for low-overhead inter-process communication
-- **Scalability**: Supports many local worker processes; Kubernetes is referenced by future-facing code paths, but no Kubernetes service-manager plugin or `ServiceRunType` is registered in this checkout, and distributed Kubernetes execution is not supported
+- **Scalability**: Supports many local worker processes and distributed Kubernetes execution through the registered `kubernetes` service-manager plugin
 
 ### Communication Patterns
 
-AIPerf uses **ZMQ proxies** for message routing between services and workers:
+AIPerf runs two distinct planes over ZMQ: a **pub/sub event bus** for data and
+telemetry, and a **DEALER/ROUTER control channel** for orchestration.
 
-- Services publish strongly-typed messages to specific topics (Pub/Sub pattern)
-- Services subscribe to relevant message types
-- Router/Dealer pattern for credit dispatch to workers
+**Event bus (ZMQ proxies).** Services publish strongly-typed messages to topics
+and subscribe to the message types they care about. This carries every message
+type *except* commands: records, telemetry, progress, results, status
+broadcasts. Alongside it are the dedicated streaming channels:
+
+- ROUTER/DEALER for credit dispatch to workers
 - PUSH/PULL fan-in for credit returns from workers back to the Timing Manager
-- Request/Reply patterns for synchronous operations
+- Request/Reply for synchronous operations
 
 For low event-loop overhead, the streaming credit sockets (the dispatch DEALER/ROUTER and the return PUSH/PULL) are driven directly off the raw ZMQ file descriptor with an edge-triggered, non-blocking batch drain rather than per-message `await` wrappers.
+
+**Control channel.** Commands, service registration, heartbeats, and lifecycle
+status do **not** ride the event bus. Each component service opens a DEALER to
+`CommAddress.CONTROL` using its service ID as the ZMQ identity; the System
+Controller binds the single ROUTER. Payloads are `msgspec` tagged-union structs
+from `aiperf.common.control_structs` rather than Pydantic `Message` subclasses.
+
+```mermaid
+flowchart LR
+    subgraph controller["System Controller"]
+        ROUTER["ROUTER<br/>CommAddress.CONTROL<br/>ROUTER_MANDATORY"]
+    end
+
+    TM["Timing Manager<br/>DEALER"]
+    DM["Dataset Manager<br/>DEALER"]
+    WM["Worker Manager<br/>DEALER"]
+    RM["Records Manager<br/>DEALER"]
+    OTHER["...every other<br/>component service"]
+
+    TM <-->|"Registration / Heartbeat<br/>StatusUpdate / Command"| ROUTER
+    DM <--> ROUTER
+    WM <--> ROUTER
+    RM <--> ROUTER
+    OTHER <--> ROUTER
+```
+
+Because the ROUTER is the only path between two non-controller services, a
+command aimed at a peer is relayed by a controller-side handler rather than sent
+directly — this is how `PROFILE_COMPLETE` and `PROFILE_CANCEL` reach their
+sibling services.
+
+Addressing is symmetric in both directions:
+
+- **Controller to service**: identified by the DEALER identity. A one-shot
+  request awaits a response; a fan-out sends to an explicit list of service IDs.
+  There is no untargeted command broadcast.
+- **Service to controller**: `send_command_to_controller()` on the same socket.
+
+Each command carries a correlation id and is answered exactly once, with an ack,
+a result, an error, or an explicit "no handler" response. See
+[`docs/dev/patterns.md`](dev/patterns.md) § "Control Channel Command Pattern".
+
+Registration is deliberately the *second* readiness proof a service gives: it
+runs after the event-bus connection probe succeeds, so a registered service has
+demonstrated both planes are live.
+
+The registration's `instance_id` remains stable across reconnects and changes
+when the service process restarts. The controller uses it to detect optional
+server-metrics history loss promptly, release the failed producer from the
+result barrier, and export inference results with an explicit telemetry error.
+Server-metrics numeric histories live on the artifact filesystem with finite
+disk and series budgets; see [long-run collection behavior](server-metrics/server-metrics.md#long-runs-and-collection-failures).
+
+**Heartbeats are sent on both planes, on purpose.** Every service emits a
+`Heartbeat` struct on the control channel *and* a `HeartbeatMessage` on the event
+bus each interval. These are not duplicates and neither may be removed as one:
+
+| Send | Consumer | Consequence of losing it |
+|---|---|---|
+| `Heartbeat` (control channel) | System Controller's service registry | The service is declared unhealthy and reaped. |
+| `HeartbeatMessage` (event bus) | `TimingManager` feeds it to `StickyCreditRouter.note_worker_heartbeat` | `WorkerLoad.last_heartbeat_ns` has no other source once the registration-time value ages out. Every worker eventually looks stale to `evict_stale_workers`, failing any sufficiently long run with `Fatal worker loss: worker_unavailable`. |
+
+The bus heartbeat is intentionally not gated on registration — the credit
+router's liveness clock is independent of the controller's registration
+handshake — while the control-channel heartbeat is, so that services do not
+provoke "unknown service" warnings before they have registered.
 
 ### State Management
 
@@ -274,11 +419,10 @@ AIPerf is built on three core principles:
 
 ## Deployment Modes
 
-AIPerf currently supports one local deployment model:
+AIPerf supports two deployment models:
 
 - **Multiprocess Mode**: Each service runs as a separate process on a single node (default for single-node deployments)
-
-Kubernetes is referenced by future-facing code paths, but no Kubernetes service-manager plugin or `ServiceRunType` is registered in this checkout; do not treat Kubernetes distributed execution as supported.
+- **Kubernetes Mode**: Control-plane services run as sibling containers in the controller pod, while workers and record processors run in external pods managed by JobSet.
 
 ## Configuration Envelope
 

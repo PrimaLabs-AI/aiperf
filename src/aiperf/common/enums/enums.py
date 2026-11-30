@@ -89,24 +89,41 @@ class CommAddress(CaseInsensitiveStrEnum):
 
 
 class CommandType(CaseInsensitiveStrEnum):
+    BENCHMARK_COMPLETE = "benchmark_complete"
+    """Hand the API the run's terminal state once results are exported and marked
+    ready. The ack is the controller's proof that the API serves the terminal
+    status before it is retired."""
+    FINALIZE_ARTIFACTS = "finalize_artifacts"
+    """Flush and durably publish artifacts before service communication stops."""
+    GET_POD_STATES = "get_pod_states"
+    """Return the SystemController's authoritative worker-pod state snapshot."""
     REALTIME_METRICS = "realtime_metrics"
-    PROCESS_RECORDS = "process_records"
     PROFILE_CANCEL = "profile_cancel"
     PROFILE_COMPLETE = "profile_complete"
     PROFILE_CONFIGURE = "profile_configure"
     PROFILE_START = "profile_start"
-    REGISTER_SERVICE = "register_service"
     SHUTDOWN = "shutdown"
-    SHUTDOWN_WORKERS = "shutdown_workers"
     SPAWN_WORKERS = "spawn_workers"
     START_REALTIME_TELEMETRY = "start_realtime_telemetry"
+    ABORT = "abort"
+    """Signal sibling pod peers (workers/record-processors) to exit the process
+    with a non-zero status so kubelet restarts them. Used by WorkerGroupManager
+    when its own lifecycle failed -- a clean SHUTDOWN would let siblings exit 0
+    and leave the pod permanently half-dead at 1/13 Ready."""
 
 
-class CommandResponseStatus(CaseInsensitiveStrEnum):
-    ACKNOWLEDGED = "acknowledged"
-    FAILURE = "failure"
-    SUCCESS = "success"
-    UNHANDLED = "unhandled"  # The command was received but not handled by any hook
+class ProfileCancelReason(CaseInsensitiveStrEnum):
+    """Why a PROFILE_CANCEL command was issued; controls run exit semantics."""
+
+    USER = "user"
+    WARMUP_FAILURE = "warmup_failure"
+    FAILED_REQUEST_THRESHOLD = "failed_request_threshold"
+    PROGRESS_STALL = "progress_stall"
+
+    @property
+    def is_abort(self) -> bool:
+        """Return whether the cancellation represents a benchmark failure."""
+        return self is not ProfileCancelReason.USER
 
 
 class ConversationBranchMode(CaseInsensitiveStrEnum):
@@ -117,10 +134,11 @@ class ConversationBranchMode(CaseInsensitiveStrEnum):
     - ``FORK``: child inherits the parent's accumulated message context and
       sticky-routes to the parent's worker (prefix-cache locality). Used by
       aiperf's native DAG conversation-forking semantics.
-    - ``SPAWN``: child starts with a fresh context but still sticky-co-locates
-      on the parent's worker while that sticky entry is live (no SPAWN
-      refcount bump; least-loaded after the parent entry is gone). Used for
-      sub-agent dispatch and upcoming graph-mode fan-out.
+    - ``SPAWN``: child starts with a fresh context; its first turn co-locates
+      on the parent's worker when that sticky entry is live (least-loaded
+      otherwise), then it pins to that worker under its own id (no parent
+      refcount bump). Used for sub-agent dispatch and upcoming graph-mode
+      fan-out.
     """
 
     FORK = "fork"
@@ -128,13 +146,13 @@ class ConversationBranchMode(CaseInsensitiveStrEnum):
     live responses); sticky-routes to parent's worker for prefix-cache locality."""
 
     SPAWN = "spawn"
-    """Child gets a fresh context; sticky-co-locates on the parent's worker
-    while that sticky entry is live (no SPAWN refcount bump).
+    """Child gets a fresh context; starts on the parent's worker when that
+    sticky entry is live, then pins under its own id (no parent refcount bump).
 
     Disambiguation note: this SPAWN is the DAG-branch mode (a child
     *conversation* that runs alongside its parent). It is unrelated to
-    ``SpawnWorkersCommand`` (the controller->worker-manager command that
-    spawns *worker processes*). One is dataset/orchestration semantics;
+    ``CommandType.SPAWN_WORKERS`` (the controller->worker-manager command
+    that spawns *worker processes*). One is dataset/orchestration semantics;
     the other is process lifecycle.
     """
 
@@ -423,8 +441,6 @@ class MessageType(CaseInsensitiveStrEnum):
     """
 
     ALL_RECORDS_RECEIVED = "all_records_received"
-    COMMAND = "command"
-    COMMAND_RESPONSE = "command_response"
     CONNECTION_PROBE = "connection_probe"
     CONVERSATION_REQUEST = "conversation_request"
     CONVERSATION_RESPONSE = "conversation_response"
@@ -436,7 +452,10 @@ class MessageType(CaseInsensitiveStrEnum):
     CREDIT_PHASE_START = "credit_phase_start"
     CREDIT_PHASES_CONFIGURED = "credit_phases_configured"
     CREDITS_COMPLETE = "credits_complete"
+    DATASET_CONFIG_STATUS_REQUEST = "dataset_config_status_request"
+    DATASET_CONFIG_STATUS_RESPONSE = "dataset_config_status_response"
     DATASET_CONFIGURED_NOTIFICATION = "dataset_configured_notification"
+    DATASET_DOWNLOADED_NOTIFICATION = "dataset_downloaded_notification"
     DATASET_CONFIGURATION_FAILED = "dataset_configuration_failed"
     ERROR = "error"
     HEARTBEAT = "heartbeat"
@@ -451,16 +470,20 @@ class MessageType(CaseInsensitiveStrEnum):
     PROCESS_ALL_RESULTS = "process_all_results"
     PROFILE_RESULTS = "profile_results"
     REALTIME_METRICS = "realtime_metrics"
+    REALTIME_SERVER_METRICS = "realtime_server_metrics"
     REALTIME_TELEMETRY_METRICS = "realtime_telemetry_metrics"
-    REGISTRATION = "registration"
+    RESULTS_EXPORTED = "results_exported"
     SERVICE_ERROR = "service_error"
-    STATUS = "status"
+    SYSTEM_STATE_CHANGED = "system_state_changed"
     TELEMETRY_RECORDS = "telemetry_records"
     TELEMETRY_STATUS = "telemetry_status"
-    SERVER_METRICS_RECORD = "server_metrics_record"
     SERVER_METRICS_STATUS = "server_metrics_status"
+    SERVER_METRICS_WARMUP_BOUNDARY_READY = "server_metrics_warmup_boundary_ready"
     NETWORK_LATENCY_RECORD = "network_latency_record"
+    WORKER_GROUP_STATS = "worker_group_stats"
     WORKER_HEALTH = "worker_health"
+    WORKER_POD_STATE = "worker_pod_state"
+    WORKER_STARTUP_STATE = "worker_startup_state"
     WORKER_STATUS_SUMMARY = "worker_status_summary"
 
 
@@ -625,6 +648,32 @@ class SystemState(CaseInsensitiveStrEnum):
 
     SHUTDOWN = "shutdown"
     """The system is shutting down. This is the final state."""
+
+    @property
+    def rank(self) -> int:
+        """Position in the forward-only lifecycle, for monotonicity checks.
+
+        Consumers (``AIPerfJob.status.subPhase``, dashboards) treat this as a
+        forward-only sequence, so a late message from a cancelled component
+        must not walk it backwards.
+        """
+        return _SYSTEM_STATE_ORDER[self]
+
+
+_SYSTEM_STATE_ORDER: dict[SystemState, int] = {
+    state: index
+    for index, state in enumerate(
+        (
+            SystemState.INITIALIZING,
+            SystemState.CONFIGURING,
+            SystemState.READY,
+            SystemState.PROFILING,
+            SystemState.PROCESSING,
+            SystemState.STOPPING,
+            SystemState.SHUTDOWN,
+        )
+    )
+}
 
 
 class RequestContentType(CaseInsensitiveStrEnum):

@@ -18,6 +18,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from msgspec.structs import replace as _struct_replace
+
 from aiperf.common.aiperf_logger import AIPerfLogger
 from aiperf.common.enums import CreditPhase
 from aiperf.common.environment import Environment
@@ -114,14 +116,19 @@ class CreditCallbackHandler:
                 runner's ``release_all``.
             on_warmup_abort: Optional async callback fired ONCE on the first
                 terminal WARMUP failure. Used by agentic replay to abort the run
-                early (broadcast ProfileCancelCommand) instead of letting warmup
+                early (request PROFILE_CANCEL) instead of letting warmup
                 drain to teardown -- a degraded trajectory pool means PROFILING
                 must not start, so there is no value in waiting for the rest of
                 the warmup credits to return. ``None`` -> legacy teardown-time
                 abort via the strategy's ``report_warmup_failures`` only.
         """
         self._concurrency_manager = concurrency_manager
+        # Keep the constructor-supplied orchestrator as a legacy fallback for
+        # direct users of the callback handler. PhaseRunner registers its
+        # orchestrators by runtime phase key below so overlapping seamless
+        # phases cannot replace each other's routing state.
         self._branch_orchestrator = branch_orchestrator
+        self._branch_orchestrators: dict[PhaseRuntimeKey, BranchOrchestrator] = {}
         self._session_tree_registry = session_tree_registry
         self._on_warmup_abort = on_warmup_abort
         self._warmup_abort_triggered = False
@@ -132,7 +139,7 @@ class CreditCallbackHandler:
         """The wired live warmup-abort callback, or None if not enabled.
 
         When non-None, the live path (first terminal warmup failure ->
-        ProfileCancelCommand) is authoritative and PhaseRunner skips its
+        PROFILE_CANCEL) is authoritative and PhaseRunner skips its
         teardown ``report_warmup_failures`` raise (which is only a backstop for
         the un-wired case).
         """
@@ -152,7 +159,13 @@ class CreditCallbackHandler:
             )
         )
 
-    def set_branch_orchestrator(self, orchestrator: BranchOrchestrator | None) -> None:
+    def set_branch_orchestrator(
+        self,
+        orchestrator: BranchOrchestrator | None,
+        *,
+        phase: CreditPhase | None = None,
+        phase_index: int | None = None,
+    ) -> None:
         """Inject the subagent orchestrator post-construction.
 
         Also registers a drain observer on the orchestrator so the deferred
@@ -163,29 +176,52 @@ class CreditCallbackHandler:
         check). Without this hook the phase runner relies on the pre-wait
         short-circuit + drain-timeout backstop; the drain timeout cost is
         avoided here.
+
+        When ``phase`` is supplied, the orchestrator is scoped to that phase's
+        runtime key. This lets a seamless phase continue draining after a later
+        phase with the same ``CreditPhase`` starts. Omitting ``phase`` retains
+        the legacy single-orchestrator behavior for direct callers.
         """
-        if (
-            self._branch_orchestrator is not None
-            and self._branch_orchestrator is not orchestrator
-        ):
-            self._branch_orchestrator.set_drain_observer(None)
-        self._branch_orchestrator = orchestrator
+        if phase is None:
+            previous = self._branch_orchestrator
+            if previous is not None and previous is not orchestrator:
+                previous.set_drain_observer(None)
+            self._branch_orchestrator = orchestrator
+        else:
+            key = self._phase_key(phase, phase_index)
+            previous = self._branch_orchestrators.get(key)
+            if previous is not None and previous is not orchestrator:
+                previous.set_drain_observer(None)
+            if orchestrator is None:
+                self._branch_orchestrators.pop(key, None)
+            else:
+                self._branch_orchestrators[key] = orchestrator
         if orchestrator is not None:
             orchestrator.set_drain_observer(self._on_orchestrator_drain)
+
+    def _orchestrator_for(
+        self, key: PhaseRuntimeKey, phase: CreditPhase | None = None
+    ) -> BranchOrchestrator | None:
+        """Resolve the DAG orchestrator for one concrete phase instance."""
+        orchestrator = self._branch_orchestrators.get(key)
+        if orchestrator is None and phase is not None and phase != key:
+            orchestrator = self._branch_orchestrators.get(phase)
+        return orchestrator or self._branch_orchestrator
 
     def _on_orchestrator_drain(self) -> None:
         """Re-evaluate the deferred all-credits-returned check across every
         active phase handler. Idempotent: per-handler check no-ops if the
         event is already set or the predicate disagrees.
         """
-        for handler in self._phase_handlers.values():
+        for key, handler in self._phase_handlers.items():
             if handler.lifecycle.is_complete:
                 continue
+            orchestrator = self._orchestrator_for(key)
             if (
-                self._branch_orchestrator is not None
+                orchestrator is not None
                 and not handler.progress.all_credits_returned_event.is_set()
                 and handler.progress.check_all_returned_or_cancelled()
-                and not self._branch_orchestrator.has_pending_branch_work()
+                and not orchestrator.has_pending_branch_work()
             ):
                 handler.progress.all_credits_returned_event.set()
 
@@ -203,12 +239,15 @@ class CreditCallbackHandler:
         exception from that walk degrades to False so the credit-return
         callback keeps running for every credit.
         """
-        if self._branch_orchestrator is None:
+        orchestrator = self._orchestrator_for(
+            self._phase_key(credit.phase, credit.phase_index), credit.phase
+        )
+        if orchestrator is None:
             return False
-        if self._branch_orchestrator.has_pending_branch_work():
+        if orchestrator.has_pending_branch_work():
             return True
         try:
-            if self._branch_orchestrator.get_branch_ids(credit):
+            if orchestrator.get_branch_ids(credit):
                 return True
         except Exception:
             return False
@@ -288,7 +327,7 @@ class CreditCallbackHandler:
         a degraded pool proceed to PROFILING.
 
         When ``on_warmup_abort`` is wired, the FIRST terminal failure also aborts
-        the run live (broadcast ProfileCancelCommand) instead of waiting the full
+        the run live (request PROFILE_CANCEL) instead of waiting the full
         warmup drain for the teardown-time ``report_warmup_failures`` raise: a
         single failure already breaks the contract, and the broadcast cancels
         in-flight warmup and drives a clean records-manager + system-controller
@@ -315,7 +354,7 @@ class CreditCallbackHandler:
         self._warmup_abort_triggered = True
         _logger.warning(
             lambda: f"Terminal warmup failure for trace {credit.conversation_id}; "
-            f"aborting run early (broadcasting ProfileCancelCommand)."
+            f"aborting run early (requesting PROFILE_CANCEL)."
         )
         try:
             await self._on_warmup_abort()
@@ -355,6 +394,7 @@ class CreditCallbackHandler:
                 f"credit_id={credit.id}, worker={worker_id}"
             )
             return
+        orchestrator = self._orchestrator_for(key, phase)
 
         # Late arrivals after phase complete are logged but don't affect counts
         if handler.lifecycle.is_complete:
@@ -363,6 +403,15 @@ class CreditCallbackHandler:
                 f"credit_id={credit.id}, worker={worker_id}"
             )
             return
+
+        if (
+            credit_return.ended_on_truncation
+            and credit.agent_depth == 0
+            and not credit.is_final_turn
+            and not credit_return.cancelled
+        ):
+            credit_return = self._end_conversation_early(credit_return, handler)
+            credit = credit_return.credit
 
         # 1. ATOMIC COUNTING (no await before this!)
         # DAG children are off the phase's planning books — they inherit
@@ -388,7 +437,12 @@ class CreditCallbackHandler:
 
         # 3. Release concurrency slots
         self._release_slots_for_return(
-            key, credit, credit_return, is_final_returned, handler
+            key,
+            credit,
+            credit_return,
+            is_final_returned,
+            credit.is_final_turn,
+            handler,
         )
 
         # 4. Signal completion if this was the final return. Deferred for
@@ -413,20 +467,12 @@ class CreditCallbackHandler:
         # worker's transport/server error path. We treat any non-None value as
         # an error signal; cancellation is tracked separately via
         # credit_return.cancelled and is NOT treated as a child error.
-        if (
-            credit.is_final_turn
-            and credit.agent_depth > 0
-            and self._branch_orchestrator is not None
-        ):
+        if credit.is_final_turn and credit.agent_depth > 0 and orchestrator is not None:
             try:
                 if credit_return.error is not None:
-                    await self._branch_orchestrator.on_child_errored(
-                        credit.x_correlation_id
-                    )
+                    await orchestrator.on_child_errored(credit.x_correlation_id)
                 else:
-                    await self._branch_orchestrator.on_child_leaf_reached(
-                        credit.x_correlation_id
-                    )
+                    await orchestrator.on_child_leaf_reached(credit.x_correlation_id)
             except Exception as exc:
                 _logger.warning(
                     lambda exc=exc: f"BranchOrchestrator child-completion "
@@ -468,11 +514,11 @@ class CreditCallbackHandler:
         # dispatch, but WARMUP failure accounting must still run: accelerated
         # cache-pressure warmup enables DAG intercept, and a non-overflow
         # error on a gated root would otherwise skip ``record_warmup_failure``.
-        if self._branch_orchestrator is not None and not overflow_terminal:
-            intercepted = await self._branch_orchestrator.intercept(credit)
+        if orchestrator is not None and not overflow_terminal:
+            intercepted = await orchestrator.intercept(credit)
             if intercepted:
                 await self._handle_warmup_failure(credit, credit_return, handler, phase)
-                self._finish_return_processing(handler)
+                self._finish_return_processing(key, handler, phase)
                 return
 
         # Per-tree slot release: a root's terminal return marks its tree's root
@@ -503,31 +549,33 @@ class CreditCallbackHandler:
         # behind ``can_send_child_turn`` instead — the phase-level
         # sending-complete flag is driven by root sampling exhaustion, not
         # by DAG work, but the global ``--request-count`` cap still
-        # applies. When the cap blocks a non-final child continuation, we
-        # notify the orchestrator (``on_child_stopped``) so the parent's
-        # join still drains instead of deadlocking on a child whose
-        # remaining turns will never be issued. Final-turn child returns
-        # are always passed through (the strategy is a no-op for them, but
-        # observer hooks still need to fire).
+        # applies. In terminal phases, a blocked non-final child notifies the
+        # orchestrator (``on_child_stopped``) so the parent's join can drain.
+        # Strategies requesting stopped returns (such as quota warmup) instead
+        # preserve resumable children across a phase handoff. Final-turn child
+        # returns are always passed through (the strategy is a no-op for them,
+        # but observer hooks still need to fire).
+        wants_stopped_returns = (
+            getattr(handler.strategy, "wants_returns_after_sending_complete", False)
+            is True
+        )
         is_child = credit.agent_depth > 0
         if not is_child:
-            wants_stopped_returns = (
-                getattr(handler.strategy, "wants_returns_after_sending_complete", False)
-                is True
-            )
             if handler.stop_checker.can_send_any_turn() or wants_stopped_returns:
                 await handler.strategy.handle_credit_return(
                     credit, error=credit_return.error
                 )
-        elif credit.is_final_turn or handler.stop_checker.can_send_child_turn():
+        elif (
+            credit.is_final_turn
+            or handler.stop_checker.can_send_child_turn()
+            or wants_stopped_returns
+        ):
             await handler.strategy.handle_credit_return(
                 credit, error=credit_return.error
             )
-        elif self._branch_orchestrator is not None:
+        elif orchestrator is not None:
             try:
-                await self._branch_orchestrator.on_child_stopped(
-                    credit.x_correlation_id
-                )
+                await orchestrator.on_child_stopped(credit.x_correlation_id)
             except Exception as exc:
                 _logger.warning(
                     lambda exc=exc: f"BranchOrchestrator on_child_stopped "
@@ -546,11 +594,47 @@ class CreditCallbackHandler:
         # child's evict-and-drain cascade is what clears
         # ``has_pending_branch_work``, at which point this check on the
         # child's own return path fires the event.
-        self._finish_return_processing(handler)
+        self._finish_return_processing(key, handler, phase)
 
-    def _finish_return_processing(self, handler: PhaseCallbackContext) -> None:
+    @staticmethod
+    def _end_conversation_early(
+        credit_return: CreditReturn, handler: PhaseCallbackContext
+    ) -> CreditReturn:
+        """Rewrite a truncation-ended return so the session ends on this turn.
+
+        The worker ended the conversation because this turn hit the
+        output-token cap (end_conversation_on_truncation). Shrinking the
+        credit's ``num_turns`` makes ``is_final_turn`` True for every consumer
+        below -- session counting, slot release, tree registry, strategy
+        dispatch -- so each one ends the session exactly as it would on an
+        authored final turn, with no per-consumer special case.
+
+        The skipped turns are taken off the phase's planned turn total. When
+        that leaves nothing to send, sending is marked complete here: the
+        issuer only detects the final credit at send time, and no further send
+        may happen. Synchronous, so it keeps the no-await-before-counting rule.
+        """
+        credit = credit_return.credit
+        skipped_turns = credit.num_turns - credit.turn_index - 1
+        if (
+            handler.progress.end_session_early(skipped_turns)
+            and not handler.progress.all_credits_sent_event.is_set()
+        ):
+            handler.progress.freeze_sent_counts()
+            handler.progress.all_credits_sent_event.set()
+        return _struct_replace(
+            credit_return,
+            credit=_struct_replace(credit, num_turns=credit.turn_index + 1),
+        )
+
+    def _finish_return_processing(
+        self,
+        key: PhaseRuntimeKey,
+        handler: PhaseCallbackContext,
+        phase: CreditPhase | None = None,
+    ) -> None:
         """Run completion and global-idle checks after return-driven dispatch."""
-        self._signal_all_credits_returned_if_ready(handler)
+        self._signal_all_credits_returned_if_ready(key, handler, phase)
         enforce_system_idle_cap = getattr(
             handler.strategy, "enforce_system_idle_cap", None
         )
@@ -558,7 +642,10 @@ class CreditCallbackHandler:
             enforce_system_idle_cap(handler.progress.in_flight)
 
     def _signal_all_credits_returned_if_ready(
-        self, handler: PhaseCallbackContext
+        self,
+        key: PhaseRuntimeKey,
+        handler: PhaseCallbackContext,
+        phase: CreditPhase | None = None,
     ) -> None:
         """Complete a drained phase, preserving paused warmup DAG state.
 
@@ -567,6 +654,9 @@ class CreditCallbackHandler:
         ``in_flight == 0`` alone -- without waiting for the orchestrator's
         pending branch work to drain (that work IS the handoff payload).
         """
+        orchestrator = self._orchestrator_for(key, phase)
+        if orchestrator is None:
+            return
         allows_pending_branch_handoff = (
             getattr(
                 handler.strategy,
@@ -582,12 +672,11 @@ class CreditCallbackHandler:
             else handler.progress.check_all_returned_or_cancelled()
         )
         if (
-            self._branch_orchestrator is not None
-            and not handler.progress.all_credits_returned_event.is_set()
+            not handler.progress.all_credits_returned_event.is_set()
             and all_wire_requests_returned
             and (
                 allows_pending_branch_handoff
-                or not self._branch_orchestrator.has_pending_branch_work()
+                or not orchestrator.has_pending_branch_work()
             )
         ):
             handler.progress.all_credits_returned_event.set()
@@ -598,6 +687,7 @@ class CreditCallbackHandler:
         credit: Credit,
         credit_return: CreditReturn,
         is_final_returned: bool,
+        session_ended: bool,
         handler: PhaseCallbackContext,
     ) -> None:
         """Release slots based on credit state.
@@ -612,6 +702,7 @@ class CreditCallbackHandler:
             credit: The returned credit.
             credit_return: Return details.
             is_final_returned: True if this is the last credit of the phase.
+            session_ended: Whether this return terminates the root session.
             handler: Phase callback context.
         """
         concurrency = handler.concurrency_manager
@@ -628,7 +719,7 @@ class CreditCallbackHandler:
         # is deferred to ``registry.on_root_terminal`` (called after intercept,
         # so children spawned on the final turn are counted first), which frees
         # the slot only once every descendant has also drained.
-        if credit.is_final_turn and credit.agent_depth == 0:
+        if session_ended and credit.agent_depth == 0:
             root_corr = credit.effective_root_correlation_id
             if not (tree_engaged and self._session_tree_registry.has_tree(root_corr)):
                 concurrency.release_session_slot(phase)

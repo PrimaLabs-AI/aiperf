@@ -47,6 +47,8 @@ plus the fuzzer in
 [`test_pydantic_field_fuzz.py`](https://github.com/ai-dynamo/aiperf/tree/main/tests/unit/property/test_pydantic_field_fuzz.py)
 and the round-trip in
 [`test_dump_config_roundtrip.py`](https://github.com/ai-dynamo/aiperf/tree/main/tests/unit/property/test_dump_config_roundtrip.py).
+The Kubernetes patch content-type invariant lives alongside them in
+[`test_kube_patch_invariants.py`](https://github.com/ai-dynamo/aiperf/tree/main/tests/unit/property/test_kube_patch_invariants.py).
 
 ### `test_every_json_exporter_calls_scrub_non_finite`
 
@@ -134,6 +136,31 @@ fuzzed), all distribution types
 `MultimodalDistribution`, `EmpiricalDistribution`), and
 `CLIConfig`.
 
+### Kubernetes patch content type: `test_kube_patch_invariants.py`
+
+Lives in
+[`tests/unit/property/test_kube_patch_invariants.py`](https://github.com/ai-dynamo/aiperf/tree/main/tests/unit/property/test_kube_patch_invariants.py)
+and walks the AST of every `patch_*` call under `src/aiperf/`. Two
+assertions, no baseline:
+
+- `test_every_patch_names_its_content_type` — the call must pass
+  `_content_type=` rather than inheriting the `kubernetes_asyncio`
+  default, which is always the first type the endpoint advertises
+  (`application/json-patch+json`).
+- `test_every_patch_pairs_its_body_shape_with_its_content_type` — when
+  both the constant and a literal body are visible at the call site,
+  `JSON_PATCH_CONTENT_TYPE` must carry a list of RFC 6902 operations
+  and `MERGE_PATCH_CONTENT_TYPE` must carry a dict.
+
+Presence alone is not enough: a dict body sent under an RFC 6902
+header produces `400 cannot unmarshal object into Go value of type
+[]handlers.jsonPatchOp`, which is why the second assertion exists. The
+runtime half of the same rule lives in
+`tests.harness.k8s.decode_patch_like_apiserver`, which test fakes call
+so a mismatch — or an unadvertised media type, which raises 415 —
+fails locally instead of only against a real cluster. A bare
+`AsyncMock` accepts every shape and hides both.
+
 ## The baseline-ratchet pattern
 
 Two text files act as one-way debt counters:
@@ -151,6 +178,166 @@ debt, not fixing existing debt.
 When you fix a field, just delete its line from the baseline; the
 test starts enforcing the constraint on that field on the next CI
 run.
+
+## CLI flag routing under `--config`
+
+`resolve_config` merges a YAML config file with explicitly-set CLI
+flags. Historically it only knew how to route a subset of `CLIConfig`
+into the merged dict, and **every other flag was discarded without a
+word** — `aiperf profile -f base.yaml --random-seed 42` ran with a
+different seed than the user asked for and said nothing. For a
+benchmarking tool that silently corrupts published numbers.
+
+The invariant now in force:
+
+> A CLI flag passed alongside `--config` either changes the resolved
+> config, or raises an error naming the flag. It is never silently
+> ignored.
+
+### `CLIConfig` is the source of truth
+
+The guarantee is scoped to what `resolve_config` can see, and its
+signature is the boundary:
+
+```python
+def resolve_config(cli_config: CLIConfig, config_file: Path | None = None) -> AIPerfConfig
+```
+
+Both entry points — `aiperf profile` and `aiperf service` — call it with
+nothing but their `CLIConfig` and a path. So a CLI option can influence
+the resolved `AIPerfConfig` **only** by being a field on `CLIConfig`,
+and that is a structural property of the call, not a convention someone
+has to remember. It is what lets the classification test enumerate
+`CLIConfig.model_fields` and claim completeness: there is no second
+source of flags for it to miss.
+
+Two consequences worth stating plainly:
+
+- **Command-level parameters are out of scope, by construction.**
+  `aiperf service` declares `--service-id`, `--health-host`,
+  `--health-port` and its `service_type` argument directly on the
+  command function rather than on `CLIConfig`. They are service-instance
+  plumbing, never passed to `resolve_config`, and so cannot be dropped
+  by this mechanism — they never enter it. Anything that *is* benchmark
+  configuration belongs on `CLIConfig`, precisely so this guarantee
+  covers it.
+- **The assumption is falsifiable, and this is how it would break.**
+  Giving `resolve_config` another parameter that carries user intent, or
+  having it read flags from module state or the environment, puts values
+  into the resolved config that no test enumerates. If you need to do
+  that, extend the classification to cover the new source in the same
+  breath — otherwise the suite will keep reporting a completeness it no
+  longer has.
+
+Every field on `CLIConfig` must be classified in
+[`_config_flag_routing.py`](https://github.com/ai-dynamo/aiperf/tree/main/src/aiperf/config/flags/_config_flag_routing.py):
+
+| Set | Meaning |
+| --- | --- |
+| `ROUTED_UNDER_CONFIG` | Reaches `AIPerfConfig`. Derived from the resolver's own routing tables where possible, so it cannot drift from them. |
+| `UNROUTED_UNDER_CONFIG` | Known not to route. Raises `ConfigurationError` naming the flag. |
+| `EXEMPT_FROM_CONFIG_ROUTING` | Not benchmark config at all (`--config` itself). Each entry needs a stated reason. |
+| `COMPANION_ROUTED` | Reserved hook for the invariant suite's companion test inputs; currently empty. It does not reject anything. Sweep flags that act only beside a companion are rejected by the guards in [Companion-required flags](#companion-required-flags). |
+| `MAGIC_LIST_ONLY_UNDER_CONFIG` | Routes in list form only (`--isl 128 256` becomes a sweep parameter; scalar `--isl 128` goes to the dataset). Decided per value. |
+
+### Why the guarantee holds
+
+Four layers, each covering the previous one's blind spot:
+
+1. **The universe is derived, not maintained.** Every set is
+   subtracted from `frozenset(CLIConfig.model_fields)`. You cannot add
+   a CLI option without adding a field, so nothing is checked against
+   a list someone has to remember to update.
+2. **Runtime is default-deny.** `reject_unrouted_cli_flags` computes
+   `model_fields_set - ROUTED - EXEMPT` and raises on the remainder —
+   "is this known-good?", not "is this known-bad?". It gates on
+   `model_fields_set`, never truthiness, so `--prompt-batch-size 0`
+   counts as set.
+3. **Classification is mandatory.**
+   `test_every_cli_config_field_is_classified` fails when a field
+   belongs to none of the sets, so a new flag fails CI at authoring
+   time.
+4. **The classification is verified, not trusted.** Layer 3 only
+   proves someone applied a label.
+   `test_routed_field_never_silently_no_ops` drives every routed field
+   against both a synthetic and a file dataset and asserts it changes
+   the config or raises. This is what catches whole-section
+   classifications (`OUTPUT`/`TOKENIZER`/`ACCURACY`/`SWEEPING` are
+   marked routed wholesale, so a new member is auto-classified and
+   layer 3 passes vacuously).
+
+Two further invariants guard the merge itself:
+`test_override_emits_no_key_the_user_did_not_set` runs `build_dataset`
+twice with different values for one field — any emitted key identical
+across both runs is a materialized default that would overwrite a YAML
+value the user never mentioned. `test_routed_dataset_field_actually_changes_the_resolved_config`
+covers the dataset block specifically.
+
+### Adding a new CLI flag
+
+1. Add the field to `CLIConfig` as usual. CI now fails with
+   `CLI fields are unclassified for the --config path: [...]`.
+2. Decide what the flag should do under `--config`:
+   - **Route it** (preferred). Dataset-shaping fields flow through
+     `build_dataset` automatically. Otherwise wire it into
+     `build_cli_overrides` — check first whether a builder already
+     exists, as `build_mlflow`/`build_otel`/`build_network_latency`
+     did while going uncalled.
+   - **Or list it in `UNROUTED_UNDER_CONFIG`**, so users get an error
+     naming the flag rather than a wrong benchmark.
+3. If the invariant suite cannot generate a value from the
+   annotation (`typing.Any`, free-form strings), add one to
+   `FIELD_PROBE_VALUES` or list the field in `UNDRIVABLE_FIELDS` with
+   a reason. Do not let it report as skipped — a skip is invisible in
+   CI, which is exactly how a coverage hole hides.
+
+### Known gaps
+
+`--no-fixed-schedule` (`disable_auto_fixed_schedule`) is unrouted and loud:
+it is consumed during phase construction, which this path does not rebuild.
+
+### Companion-required flags
+
+Some routed flags only mean something beside another flag. Under `--config`
+a missing companion raises instead of resolving to a silent no-op:
+
+- Recipe inputs (`RECIPE_INPUT_FIELDS`: `--concurrency-min/max/steps`,
+  `--isl-*`, `--osl-*`, `--degradation-*`, the `*-sla-ms` targets,
+  `--error-rate-sla`, `--slo-attainment-fraction`, `--search-style`,
+  `--isl-osl-pairs`) need `--search-recipe`.
+- `--convergence-mode/stat/threshold` need `--convergence-metric` or a
+  `multi_run.convergence` block in the config file.
+- `--sweep-type` needs list-valued CLI flags and no `sweep:` in the file.
+- `--search-sla` needs `--search-recipe` or `--search-space`, and is not
+  applied to a scenario recipe. `--search-sla-tier` needs an adaptive search:
+  `--search-space`, or a recipe that expands to one.
+- `--search-recipe` and `--search-space` each build their own sweep, so
+  either one beside a `sweep:` in the file raises.
+- `--parameter-sweep-*` need a final sweep to write to, and
+  `--parameter-sweep-mode/same-seed` a non-adaptive one.
+- `--variant` keys cannot set flags the resolver applies to the whole sweep
+  after the merge (`--parameter-sweep-*`, `--convergence-mode/stat/threshold`,
+  `--sweep-type`), cannot be unrouted or miss a companion, and cannot change
+  anything outside `benchmark:` (e.g. `--num-profile-runs`); each raises.
+- `aiperf kube sweep` rejects only the flags that define a sweep
+  (`--search-recipe`, `--search-space`, `--sweep-type`, `--variant`) against a
+  file `sweep:` (`reject_cli_flags_against_hoisted_blocks`).
+  `--parameter-sweep-*` and `--convergence-mode/stat/threshold` apply to the
+  file's `sweep:` / `multiRun.convergence` blocks as they do under `--config`.
+
+The pre-merge rules live in `reject_missing_sweep_companions`
+(`_config_flag_routing.py`), the recipe-kind rule for the search filters in
+`reject_search_filters_for_recipe`, and the final-sweep rules in the
+resolver's `_apply_parameter_sweep_overrides`. The CLI-only path does not
+enforce them yet. `SWEEP_FLAG_COMPANIONS` in the invariant test maps each of
+these flags to a companion that reads it, so
+`test_routed_field_never_silently_no_ops` checks them for real.
+
+This list is what is enforced, not every sweep flag. The rest of the
+`--search-*` / `--optuna-*` family and the multi-run trial flags
+(`--confidence-level`, `--profile-run-*`, ...) are routed, but their
+invariant probes still fail to parse on their own, so the no-op test passes
+them without exercising routing.
 
 ## Extending the suite
 

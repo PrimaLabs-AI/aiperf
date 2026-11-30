@@ -1,15 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
-from unittest.mock import AsyncMock
+import itertools
+from collections.abc import Awaitable, Callable
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from pytest import param
 
 from aiperf.common.enums import ConversationBranchMode, CreditPhase
-from aiperf.credit.messages import FirstToken
+from aiperf.credit.messages import CreditReturn, FirstToken
 from aiperf.credit.sticky_router import StickyCreditRouter, _StickyEntry
 from aiperf.credit.structs import Credit
 from tests.unit.timing.conftest import make_credit
+
+SendFn = Callable[..., Awaitable[str]]
 
 
 class TestStickyCreditRouterFairLoadBalancing:
@@ -154,36 +159,48 @@ class TestStickyCreditRouterLoadTracking:
 
         assert router._workers["worker-1"].in_flight_credits == 0
 
-        router._track_credit_sent("worker-1", 1)
+        credit = make_credit(id=1, corr_id="s1", num_turns=1)
+        router._track_credit_sent("worker-1", credit)
         assert router._workers["worker-1"].in_flight_credits == 1
         assert router._workers["worker-1"].total_sent_credits == 1
+        assert ("profiling", None, 1) in router._workers["worker-1"].active_credit_ids
 
-        router._track_credit_sent("worker-1", 2)
+        credit2 = make_credit(id=2, corr_id="s2", num_turns=1)
+        router._track_credit_sent("worker-1", credit2)
         assert router._workers["worker-1"].in_flight_credits == 2
         assert router._workers["worker-1"].total_sent_credits == 2
+        assert ("profiling", None, 2) in router._workers["worker-1"].active_credit_ids
 
     async def test_track_credit_returned(self, benchmark_run) -> None:
         router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
         router._register_worker("worker-1")
 
         router._workers["worker-1"].in_flight_credits = 5
-        router._workers["worker-1"].active_credit_ids.add(1)
-        router._workers["worker-1"].active_credit_ids.add(2)
+        router._workers["worker-1"].active_credit_ids.add(("profiling", None, 1))
+        router._workers["worker-1"].active_credit_ids.add(("profiling", None, 2))
         router._workers_by_load[0].discard("worker-1")
         router._workers_by_load[5].add("worker-1")
         router._min_load = 5
 
+        credit = make_credit(id=1, corr_id="s1", num_turns=1)
         router._track_credit_returned(
-            "worker-1", 1, cancelled=False, error_reported=False
+            "worker-1", credit, cancelled=False, error_reported=False
         )
         assert router._workers["worker-1"].in_flight_credits == 4
         assert router._workers["worker-1"].total_completed_credits == 1
+        assert ("profiling", None, 1) not in router._workers[
+            "worker-1"
+        ].active_credit_ids
 
+        credit2 = make_credit(id=2, corr_id="s2", num_turns=1)
         router._track_credit_returned(
-            "worker-1", 2, cancelled=False, error_reported=False
+            "worker-1", credit2, cancelled=False, error_reported=False
         )
         assert router._workers["worker-1"].in_flight_credits == 3
         assert router._workers["worker-1"].total_completed_credits == 2
+        assert ("profiling", None, 2) not in router._workers[
+            "worker-1"
+        ].active_credit_ids
 
     async def test_register_worker(self, benchmark_run) -> None:
         router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
@@ -514,9 +531,13 @@ class TestStickyCreditRouterCancellation:
         router._register_worker("worker-1")
         router._register_worker("worker-2")
 
-        # worker-1 has 3 in-flight credits
+        # worker-1 has 3 in-flight credits (composite keys: (phase, phase_index, credit_id))
         router._workers["worker-1"].in_flight_credits = 3
-        router._workers["worker-1"].active_credit_ids = {1, 2, 3}
+        router._workers["worker-1"].active_credit_ids = {
+            ("warmup", None, 1),
+            ("warmup", None, 2),
+            ("warmup", None, 3),
+        }
         # worker-2 has 0 in-flight credits
         router._workers["worker-2"].in_flight_credits = 0
 
@@ -527,6 +548,87 @@ class TestStickyCreditRouterCancellation:
         call_args = router._router_client.send_to.call_args[0]
         assert call_args[0] == "worker-1"
         assert call_args[1].credit_ids == {1, 2, 3}
+
+    @pytest.mark.parametrize(
+        "active_credit_ids, expected_wire_ids, expected_count",
+        [
+            param(
+                {("warmup", None, 5), ("profiling", 0, 5)},
+                {5},
+                2,
+                id="same_int_id_across_two_phases",
+            ),
+            param(
+                {("profiling", 0, 7), ("profiling", 1, 7)},
+                {7},
+                2,
+                id="same_int_id_across_two_phase_indexes",
+            ),
+            param(
+                {("warmup", None, 1), ("warmup", None, 2)},
+                {1, 2},
+                2,
+                id="distinct_ids_same_phase",
+            ),
+        ],
+    )  # fmt: skip
+    async def test_cancel_all_credits_same_id_across_phases_counts_both(
+        self,
+        benchmark_run,
+        active_credit_ids: set[tuple[str, int | None, int]],
+        expected_wire_ids: set[int],
+        expected_count: int,
+    ) -> None:
+        """Composite keys must survive the cancel path so the count is not collapsed.
+
+        Credit ids restart at 0 every phase, so under seamless overlap the same
+        int is live in two phases at once. The wire message carries bare ids
+        (``CancelCredits.credit_ids`` is ``set[int]``), so collapsing there is
+        expected -- but the router's own set and reported count must stay
+        composite, or cancellation silently under-reports.
+        """
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+        router._register_worker("worker-1")
+        router._workers["worker-1"].in_flight_credits = len(active_credit_ids)
+        router._workers["worker-1"].active_credit_ids = set(active_credit_ids)
+
+        with patch.object(router, "info") as info:
+            await router.cancel_all_credits()
+
+        assert router._router_client.send_to.call_count == 1
+        assert router._router_client.send_to.call_args[0][1].credit_ids == (
+            expected_wire_ids
+        )
+        info.assert_called_once()
+        assert f"{expected_count} in-flight credits" in info.call_args[0][0]
+
+    async def test_cancel_all_credits_colliding_ids_across_workers_sum_correctly(
+        self, benchmark_run
+    ) -> None:
+        """Per-worker composite sets must sum, not merge, across workers."""
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+        router._register_worker("worker-1")
+        router._register_worker("worker-2")
+
+        router._workers["worker-1"].in_flight_credits = 2
+        router._workers["worker-1"].active_credit_ids = {
+            ("warmup", None, 3),
+            ("profiling", 0, 3),
+        }
+        router._workers["worker-2"].in_flight_credits = 2
+        router._workers["worker-2"].active_credit_ids = {
+            ("warmup", None, 3),
+            ("profiling", 0, 3),
+        }
+
+        with patch.object(router, "info") as info:
+            await router.cancel_all_credits()
+
+        assert router._router_client.send_to.call_count == 2
+        info.assert_called_once()
+        assert "4 in-flight credits across 2 workers" in info.call_args[0][0]
 
     async def test_cancel_all_credits_no_workers_with_in_flight(
         self, benchmark_run
@@ -553,6 +655,39 @@ class TestStickyCreditRouterCancellation:
         await router.cancel_all_credits()
 
         assert router._cancellation_pending is True
+
+    async def test_cancellation_suppression_expires_and_is_not_latched(
+        self, benchmark_run
+    ) -> None:
+        """Suppression is a drain window, not a permanent latch.
+
+        Cancellation is global while begin_phase is per-phase, so under
+        seamless overlap a warmup drain can cancel after profiling has already
+        called begin_phase. A latched flag would then disable reconciliation,
+        orphan detection and in-flight warnings for the whole remaining run.
+        """
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+
+        await router.cancel_all_credits()
+        assert router._cancellation_pending is True
+
+        # Nothing calls begin_phase again (profiling already started); the
+        # window must still lapse on its own.
+        router._cancellation_pending_until_ns -= int(1e12)
+        assert router._cancellation_pending is False
+
+    async def test_begin_phase_closes_cancellation_window(self, benchmark_run) -> None:
+        """A new phase starting still clears suppression immediately."""
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+
+        await router.cancel_all_credits()
+        assert router._cancellation_pending is True
+
+        router.begin_phase(CreditPhase.PROFILING, phase_index=None)
+
+        assert router._cancellation_pending is False
 
 
 class TestStickyCreditRouterWorkerUnregistration:
@@ -613,11 +748,13 @@ class TestStickyCreditRouterMinLoadTracking:
 
         assert router._min_load == 0
 
-        router._track_credit_sent("worker-1", 1)
+        credit1 = make_credit(id=1, corr_id="s1", num_turns=1)
+        router._track_credit_sent("worker-1", credit1)
         # worker-2 still at 0, so min_load stays 0
         assert router._min_load == 0
 
-        router._track_credit_sent("worker-2", 2)
+        credit2 = make_credit(id=2, corr_id="s2", num_turns=1)
+        router._track_credit_sent("worker-2", credit2)
         # Both workers now at 1, min_load should be 1
         assert router._min_load == 1
 
@@ -629,16 +766,19 @@ class TestStickyCreditRouterMinLoadTracking:
         router._register_worker("worker-2")
 
         # Send credits to both workers
-        router._track_credit_sent("worker-1", 1)
-        router._track_credit_sent("worker-2", 2)
-        router._track_credit_sent("worker-1", 3)
+        credit1 = make_credit(id=1, corr_id="s1", num_turns=1)
+        credit2 = make_credit(id=2, corr_id="s2", num_turns=1)
+        credit3 = make_credit(id=3, corr_id="s3", num_turns=1)
+        router._track_credit_sent("worker-1", credit1)
+        router._track_credit_sent("worker-2", credit2)
+        router._track_credit_sent("worker-1", credit3)
 
         # worker-1: 2 in-flight, worker-2: 1 in-flight
         assert router._min_load == 1
 
         # Return from worker-2, now at 0
         router._track_credit_returned(
-            "worker-2", 2, cancelled=False, error_reported=False
+            "worker-2", credit2, cancelled=False, error_reported=False
         )
         assert router._min_load == 0
 
@@ -674,10 +814,11 @@ class TestStickyCreditRouterErrorTracking:
         router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
 
         router._register_worker("worker-1")
-        router._track_credit_sent("worker-1", 1)
+        credit = make_credit(id=1, corr_id="test", num_turns=1)
+        router._track_credit_sent("worker-1", credit)
 
         router._track_credit_returned(
-            "worker-1", 1, cancelled=False, error_reported=True
+            "worker-1", credit, cancelled=False, error_reported=True
         )
 
         assert router._workers["worker-1"].total_errors_reported == 1
@@ -688,10 +829,11 @@ class TestStickyCreditRouterErrorTracking:
         router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
 
         router._register_worker("worker-1")
-        router._track_credit_sent("worker-1", 1)
+        credit = make_credit(id=1, corr_id="test", num_turns=1)
+        router._track_credit_sent("worker-1", credit)
 
         router._track_credit_returned(
-            "worker-1", 1, cancelled=True, error_reported=True
+            "worker-1", credit, cancelled=True, error_reported=True
         )
 
         assert router._workers["worker-1"].total_cancelled_credits == 1
@@ -962,7 +1104,8 @@ class TestStickyCreditRouterNoRequestShortCircuit:
         router._router_client.send_to.assert_called_once()
         assert router._router_client.send_to.call_args[0][0] == "worker-1"
         assert router._workers["worker-1"].in_flight_credits == 1
-        assert credit.id in router._workers["worker-1"].active_credit_ids
+        # Check composite key: (phase, phase_index, credit_id)
+        assert ("profiling", None, 1) in router._workers["worker-1"].active_credit_ids
 
 
 class TestStickyCreditRouterWorkerReadiness:
@@ -1016,10 +1159,58 @@ class TestStickyCreditRouterWorkerReadiness:
         await wait_task
 
 
+@pytest.fixture
+def two_worker_router(benchmark_run) -> StickyCreditRouter:
+    r = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+    r._router_client.send_to = AsyncMock()
+    r._register_worker("worker-A")
+    r._register_worker("worker-B")
+    return r
+
+
+@pytest.fixture
+def send(two_worker_router: StickyCreditRouter) -> SendFn:
+    ids = itertools.count()
+
+    async def _send(
+        x_corr: str,
+        turn: int,
+        num_turns: int,
+        *,
+        parent: str | None = None,
+        mode: ConversationBranchMode | None = None,
+        has_forks: bool = False,
+    ) -> str:
+        if mode is None:
+            mode = (
+                ConversationBranchMode.SPAWN if parent else ConversationBranchMode.FORK
+            )
+        credit = Credit(
+            id=next(ids),
+            phase=CreditPhase.PROFILING,
+            conversation_id=f"conv-{x_corr}",
+            x_correlation_id=x_corr,
+            turn_index=turn,
+            num_turns=num_turns,
+            issued_at_ns=0,
+            parent_correlation_id=parent,
+            branch_mode=mode,
+            has_forks=has_forks,
+        )
+        await two_worker_router.send_credit(credit)
+        return two_worker_router._router_client.send_to.call_args.args[0]
+
+    return _send
+
+
+def _total_active(router: StickyCreditRouter) -> int:
+    return sum(w.active_sessions for w in router._workers.values())
+
+
 class TestStickyCreditRouterDAGChildren:
-    """Sticky routing honors parent_correlation_id so DAG children land on
-    the parent's worker, with refcount-based eviction that survives the
-    parent's own final turn until children complete."""
+    """DAG child routing: FORK children share the parent's refcounted entry;
+    SPAWN children start on the parent's worker when its entry is live and
+    then pin under their own id."""
 
     def _child_credit(
         self, *, corr_id: str, parent_corr: str, turn: int = 0, num_turns: int = 1
@@ -1120,18 +1311,18 @@ class TestStickyCreditRouterDAGChildren:
         assert "root" in router._sticky_sessions
         assert router._sticky_sessions["root"].ref_count == 1
 
-    async def test_parent_final_turn_with_spawns_defers_eviction(
+    async def test_send_credit_parent_final_turn_with_forks_defers_eviction(
         self, benchmark_run
     ) -> None:
-        """Race fix: parent's final turn that declares subagent_spawns must
-        NOT evict the sticky entry — the orchestrator's register_child_routing
+        """Race fix: parent's final turn that forks must NOT evict the sticky
+        entry — the orchestrator's register_child_routing
         calls fire after the credit return, so the entry must survive to be
         bumped back up. Eviction defers to release_child_routing."""
         router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
         router._router_client.send_to = AsyncMock()
         router._register_worker("worker-A")
 
-        # Parent's one-and-only turn: turn 0, num_turns=1 (final), with spawns.
+        # Parent's one-and-only turn: turn 0, num_turns=1 (final), with forks.
         parent_credit = make_credit(
             id=1,
             conv_id="parent-conv",
@@ -1163,7 +1354,7 @@ class TestStickyCreditRouterDAGChildren:
         router.release_child_routing("root")
         assert "root" not in router._sticky_sessions
 
-    async def test_parent_final_turn_without_spawns_evicts_normally(
+    async def test_send_credit_parent_final_turn_without_forks_evicts_normally(
         self, benchmark_run
     ) -> None:
         """Regression guard: non-DAG parents (has_forks=False)
@@ -1189,12 +1380,12 @@ class TestStickyCreditRouterDAGChildren:
         assert "root" not in router._sticky_sessions
         assert router._workers["worker-A"].active_sessions == 0
 
-    async def test_parent_single_turn_with_spawns_creates_entry(
+    async def test_parent_single_turn_with_forks_creates_entry(
         self, benchmark_run
     ) -> None:
-        """When the parent's only turn is also its final turn and declares
-        spawns, the sticky entry must still be created — otherwise children
-        have no entry to find when orchestrator calls register_child_routing."""
+        """When the parent's only turn is also its final turn and forks, the
+        sticky entry must still be created — otherwise FORK children have no
+        entry to find when orchestrator calls register_child_routing."""
         router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
         router._router_client.send_to = AsyncMock()
         router._register_worker("worker-A")
@@ -1212,52 +1403,30 @@ class TestStickyCreditRouterDAGChildren:
         assert "root" in router._sticky_sessions
         assert router._sticky_sessions["root"].worker_id == "worker-A"
 
-    async def test_spawn_child_does_not_create_parent_entry_or_leak_sessions(
-        self, benchmark_run
+    async def test_send_credit_spawn_child_without_parent_entry_pins_own_id(
+        self, two_worker_router, send
     ) -> None:
-        """A SPAWN child whose parent's sticky entry was already evicted must
-        NOT auto-create a parent-keyed entry.
+        """No parent-keyed entry is minted; the child's own entry ends with it.
 
-        The auto-create path keyed by ``parent_correlation_id`` would mint a
-        fresh _StickyEntry and bump ``active_sessions`` with no eviction path
-        (final-turn eviction is gated on parent_correlation_id is None),
-        permanently leaking active_sessions and biasing load balancing.
-        With the parent entry gone, SPAWN children route least-loaded
-        instead."""
-        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
-        router._router_client.send_to = AsyncMock()
-        router._register_worker("worker-A")
-        assert router._workers["worker-A"].active_sessions == 0
-
-        # SPAWN child, non-final turn, parent entry already gone.
-        spawn_child = Credit(
-            id=999,
-            phase=CreditPhase.PROFILING,
-            conversation_id="child-conv",
-            x_correlation_id="child1",
-            turn_index=0,
-            num_turns=2,
-            issued_at_ns=0,
-            parent_correlation_id="root",
-            branch_mode=ConversationBranchMode.SPAWN,
-        )
-        await router.send_credit(spawn_child)
-
-        # No parent-keyed entry minted; active_sessions not leaked.
-        assert "root" not in router._sticky_sessions
-        assert router._workers["worker-A"].active_sessions == 0
-        # Routed least-loaded to the only worker.
-        assert router._router_client.send_to.call_args[0][0] == "worker-A"
+        This is the rootless replay lane: ``parent_correlation_id`` names a
+        root that never sends a request, so the parent entry never exists.
+        """
+        kid_worker = await send("kid", 0, 2, parent="root")
+        assert "root" not in two_worker_router._sticky_sessions
+        assert two_worker_router._sticky_sessions["kid"].worker_id == kid_worker
+        assert await send("kid", 1, 2, parent="root") == kid_worker
+        assert "kid" not in two_worker_router._sticky_sessions
+        assert _total_active(two_worker_router) == 0
 
     async def test_fork_child_does_not_create_parent_entry_when_absent(
         self, benchmark_run
     ) -> None:
         """A FORK child whose parent sticky entry was already evicted must NOT
-        auto-create a parent-keyed entry (same leak as SPAWN).
+        auto-create a parent-keyed entry.
 
         Auto-create keyed by ``parent_correlation_id`` would mint a fresh
         ``_StickyEntry`` and bump ``active_sessions`` with no eviction path
-        (final-turn eviction requires ``parent_correlation_id is None``).
+        (final-turn eviction is keyed by the owner's own id).
         When the parent entry still exists, FORK children co-locate via the
         sticky hit path and never reach auto-create.
         """
@@ -1388,6 +1557,115 @@ class TestStickyCreditRouterDAGChildren:
         assert "root" in router._sticky_sessions
         assert router._workers["worker-A"].active_sessions == 1
 
+    async def test_send_credit_spawn_child_parent_resumes_elsewhere_keeps_worker(
+        self, two_worker_router, send
+    ) -> None:
+        """Join-gated root: the child's first turn dispatches before the root has
+        an entry, so the child must pin under its own id and not follow the
+        root once it starts on another worker. Every worker a child visits keeps
+        a decoded UserSession copy until process exit."""
+        kid_worker = await send("kid", 0, 4, parent="root")
+        root_worker = await send("root", 5, 9)  # gated parent resumes mid-child
+        assert root_worker != kid_worker
+        for turn in range(1, 4):
+            assert await send("kid", turn, 4, parent="root") == kid_worker
+        assert "kid" not in two_worker_router._sticky_sessions
+
+    async def test_send_credit_spawn_child_outlives_parent_keeps_parent_worker(
+        self, two_worker_router, send
+    ) -> None:
+        """Finished root: ``has_forks`` counts FORK branches only, so the root's
+        final turn pops its entry while SPAWN children are still running. The
+        child must keep routing via its own entry instead of going least-loaded
+        on every remaining turn."""
+        parent_worker = await send("root", 0, 2)
+        assert await send("kid", 0, 5, parent="root") == parent_worker
+        await send("root", 1, 2)
+        assert "root" not in two_worker_router._sticky_sessions
+        for turn in range(1, 5):
+            assert await send("kid", turn, 5, parent="root") == parent_worker
+        assert _total_active(two_worker_router) == 0
+
+    async def test_send_credit_spawn_child_worker_unregisters_repins_once(
+        self, two_worker_router, send
+    ) -> None:
+        """Unregistering a worker drops the entries it owned. The child must take
+        one least-loaded hop and mint a fresh entry there, not route
+        least-loaded on every remaining turn. The final turn must then clear the
+        session from the new worker's counters, or least-loaded selection keeps
+        seeing a phantom session there."""
+        router = two_worker_router
+        router._register_worker("worker-C")
+        kid_worker = await send("kid", 0, 4, parent="root")
+        router._unregister_worker(kid_worker)
+        assert "kid" not in router._sticky_sessions
+        new_worker = await send("kid", 1, 4, parent="root")
+        assert new_worker != kid_worker
+        assert router._workers[new_worker].active_sessions == 1
+        assert await send("kid", 2, 4, parent="root") == new_worker
+        await send("kid", 3, 4, parent="root")
+        assert all(w.active_sessions == 0 for w in router._workers.values())
+        assert all(not w.active_session_ids for w in router._workers.values())
+
+    async def test_send_credit_single_turn_spawn_child_with_forks_hosts_fork_children(
+        self, two_worker_router, send
+    ) -> None:
+        """A one-turn SPAWN child that forks keeps its entry for FORK grandchildren.
+
+        The orchestrator does not call register/release_child_routing in
+        production yet, so there the entry is kept until run end.
+        """
+        kid_worker = await send("kid", 0, 1, parent="root", has_forks=True)
+        two_worker_router.register_child_routing("kid", "gk")
+        fork_worker = await send(
+            "gk", 0, 2, parent="kid", mode=ConversationBranchMode.FORK
+        )
+        assert fork_worker == kid_worker
+        two_worker_router.release_child_routing("kid")
+        assert "kid" not in two_worker_router._sticky_sessions
+        assert "gk" not in two_worker_router._sticky_sessions
+        assert _total_active(two_worker_router) == 0
+
+    async def test_send_credit_nested_spawn_child_colocates_with_spawn_parent(
+        self, two_worker_router, send
+    ) -> None:
+        """A SPAWN child's own entry is what its SPAWN children follow on their
+        first turn, so nested subagents co-locate like a root and its children,
+        and the grandchild keeps that worker after the middle entry is popped."""
+        kid_worker = await send("kid", 0, 2, parent="root")
+        assert await send("gkid", 0, 2, parent="kid") == kid_worker
+        await send("kid", 1, 2, parent="root")
+        assert await send("gkid", 1, 2, parent="kid") == kid_worker
+        assert _total_active(two_worker_router) == 0
+
+    async def test_send_credit_single_turn_spawn_child_with_live_parent_leaves_parent_entry(
+        self, two_worker_router, send
+    ) -> None:
+        """Final-turn release now also runs for SPAWN children, but a one-turn
+        child routes via the parent's key and owns no entry. Releasing the
+        routed entry instead of the child's own would unpin a still-running
+        root and drop its active_sessions slot."""
+        await send("root", 0, 3)
+        await send("kid", 0, 1, parent="root")
+        entry = two_worker_router._sticky_sessions["root"]
+        assert entry.ref_count == 1
+        assert entry.parent_final_seen is False
+        assert _total_active(two_worker_router) == 1
+
+    async def test_send_credit_pre_session_spawn_child_counts_one_session(
+        self, two_worker_router, send
+    ) -> None:
+        """Pre-session SPAWN children carry no parent id, so they take the root
+        path. Guards against the SPAWN-child branch also minting an entry and
+        counting the session twice in active_sessions."""
+        spawn = ConversationBranchMode.SPAWN
+        await send("pre", 0, 3, mode=spawn)
+        assert list(two_worker_router._sticky_sessions) == ["pre"]
+        assert _total_active(two_worker_router) == 1
+        await send("pre", 1, 3, mode=spawn)
+        await send("pre", 2, 3, mode=spawn)
+        assert _total_active(two_worker_router) == 0
+
 
 class TestVirtualReturnFatalError:
     """A failing request-free virtual-return callback must be forwarded to the
@@ -1417,3 +1695,219 @@ class TestVirtualReturnFatalError:
         assert len(captured) == 1
         assert isinstance(captured[0], RuntimeError)
         assert "intercept blew up" in str(captured[0])
+
+
+class TestStickyCreditRouterFinalTurnAccounting:
+    """Final-turn eviction must credit the worker that held the session."""
+
+    async def test_final_turn_decrements_the_pinned_worker_not_the_new_one(
+        self, benchmark_run
+    ) -> None:
+        """A re-routed final turn drove the *new* worker's counter negative.
+
+        The eviction block decremented ``self._workers[worker_id]`` -- the
+        freshly-selected worker -- rather than the worker the sticky entry was
+        actually counted against. active_sessions is the first element of the
+        tie-break key, so a worker pushed to -1 wins every subsequent tie for
+        the rest of the run.
+        """
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+        router._register_worker("worker-1")
+        router._register_worker("worker-2")
+
+        # The session is pinned to worker-1 and counted there. Routing keys are
+        # correlation ids, not conversation ids.
+        entry = _StickyEntry(worker_id="worker-1")
+        router._sticky_sessions["corr-9"] = entry
+        router._workers["worker-1"].active_sessions = 1
+        router._workers["worker-1"].active_session_ids.add("corr-9")
+
+        # worker-1 dies, so the final turn re-routes to worker-2.
+        router._unregister_worker("worker-1")
+        router._sticky_sessions["corr-9"] = entry
+
+        credit = make_credit(
+            id=9,
+            conv_id="session-1",
+            turn=2,
+            corr_id="corr-9",
+            num_turns=3,
+        )
+        await router.send_credit(credit)
+
+        assert router._router_client.send_to.call_args[0][0] == "worker-2"
+        assert router._workers["worker-2"].active_sessions == 0
+        assert "corr-9" not in router._sticky_sessions
+
+
+class TestStickyRoutingAtDagDepth:
+    """DAG grandchildren must co-locate with the session's worker.
+
+    A credit looks its entry up by parent_correlation_id, but only the
+    session root ever owns an entry -- a depth-1 child shares the root's. So a
+    depth-2 grandchild, whose parent id is that depth-1 child, found nothing,
+    logged a warning, and fell through to least-loaded routing, losing exactly
+    the prefix-cache locality the refcount machinery exists to preserve.
+    """
+
+    async def test_grandchild_routes_to_the_session_worker(self, benchmark_run) -> None:
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+        router._register_worker("worker-1")
+        router._register_worker("worker-2")
+
+        # Root session pinned to worker-2 (the least loaded at the time).
+        router._sticky_sessions["root"] = _StickyEntry(worker_id="worker-2")
+        router._workers["worker-2"].active_sessions = 1
+        router._workers["worker-2"].active_session_ids.add("root")
+
+        # Depth-1 child registers against the root and aliases its own id.
+        router.register_child_routing("root", "child-1")
+
+        # Depth-2 grandchild's parent is child-1, not root.
+        credit = make_credit(
+            id=5,
+            conv_id="session-1",
+            turn=0,
+            corr_id="grandchild-1",
+            num_turns=1,
+            parent_correlation_id="child-1",
+        )
+        await router.send_credit(credit)
+
+        assert router._router_client.send_to.call_args[0][0] == "worker-2"
+
+    async def test_aliases_are_dropped_with_the_entry(self, benchmark_run) -> None:
+        """Leaving aliases behind would route to a worker that no longer owns
+        the session and grow the dict for the life of the run."""
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._register_worker("worker-1")
+
+        entry = _StickyEntry(worker_id="worker-1")
+        router._sticky_sessions["root"] = entry
+        router._workers["worker-1"].active_sessions = 1
+        router._workers["worker-1"].active_session_ids.add("root")
+
+        router.register_child_routing("root", "child-1")
+        assert router._sticky_sessions["child-1"] is entry
+
+        entry.parent_final_seen = True
+        entry.ref_count = 1
+        router.release_child_routing("root")
+
+        assert "root" not in router._sticky_sessions
+        assert "child-1" not in router._sticky_sessions
+
+    async def test_eviction_through_an_alias_still_frees_the_root(
+        self, benchmark_run
+    ) -> None:
+        """Eviction is driven by whichever key the caller holds.
+
+        For a DAG descendant that key is an alias, not the key the entry is
+        filed under. Popping the alias alone left the root name pointing at a
+        dead entry and left the root id in the worker's active_session_ids
+        while active_sessions was decremented -- a permanent desync biasing the
+        active_sessions-first tie-break for the rest of the run.
+        """
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._register_worker("worker-1")
+
+        entry = _StickyEntry(worker_id="worker-1", root_key="root")
+        router._sticky_sessions["root"] = entry
+        router._workers["worker-1"].active_sessions = 1
+        router._workers["worker-1"].active_session_ids.add("root")
+
+        router.register_child_routing("root", "child-1")
+        entry.parent_final_seen = True
+        entry.ref_count = 1
+
+        # The caller holds the child's id, not the root's.
+        router.release_child_routing("child-1")
+
+        assert "root" not in router._sticky_sessions
+        assert "child-1" not in router._sticky_sessions
+        assert router._workers["worker-1"].active_sessions == 0
+        assert router._workers["worker-1"].active_session_ids == set()
+
+
+class TestStickyCreditRouterEndedOnTruncation:
+    """A conversation ended early on truncation never sends its final turn, so
+    the return itself must release the sticky entry."""
+
+    async def _send_first_turn(self, router: StickyCreditRouter) -> Credit:
+        credit = make_credit(id=1, conv_id="s", turn=0, corr_id="corr-t", num_turns=3)
+        await router.send_credit(credit)
+        return credit
+
+    async def test_handle_router_message_ended_on_truncation_releases_sticky(
+        self, benchmark_run
+    ) -> None:
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+        router._register_worker("worker-A")
+        credit = await self._send_first_turn(router)
+        assert router._workers["worker-A"].active_sessions == 1
+
+        await router._handle_router_message(
+            "worker-A", CreditReturn(credit=credit, ended_on_truncation=True)
+        )
+
+        assert "corr-t" not in router._sticky_sessions
+        assert router._workers["worker-A"].active_sessions == 0
+        assert "corr-t" not in router._workers["worker-A"].active_session_ids
+
+    async def test_handle_router_message_plain_return_keeps_sticky(
+        self, benchmark_run
+    ) -> None:
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+        router._register_worker("worker-A")
+        credit = await self._send_first_turn(router)
+
+        await router._handle_router_message("worker-A", CreditReturn(credit=credit))
+
+        assert router._sticky_sessions["corr-t"].worker_id == "worker-A"
+        assert router._workers["worker-A"].active_sessions == 1
+
+    async def test_handle_router_message_cancelled_return_keeps_sticky(
+        self, benchmark_run
+    ) -> None:
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._router_client.send_to = AsyncMock()
+        router._register_worker("worker-A")
+        credit = await self._send_first_turn(router)
+
+        await router._handle_router_message(
+            "worker-A",
+            CreditReturn(credit=credit, cancelled=True, ended_on_truncation=True),
+        )
+
+        assert "corr-t" in router._sticky_sessions
+
+    async def test_handle_router_message_ended_without_sticky_entry_is_noop(
+        self, benchmark_run
+    ) -> None:
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._register_worker("worker-A")
+        credit = make_credit(id=1, conv_id="s", turn=0, corr_id="corr-t", num_turns=3)
+
+        await router._handle_router_message(
+            "worker-A", CreditReturn(credit=credit, ended_on_truncation=True)
+        )
+
+        assert router._sticky_sessions == {}
+        assert router._workers["worker-A"].active_sessions == 0
+
+    async def test_release_sticky_for_early_end_owner_worker_gone_pops_entry(
+        self, benchmark_run
+    ) -> None:
+        router = StickyCreditRouter(run=benchmark_run, service_id="test-router")
+        router._sticky_sessions["corr-t"] = _StickyEntry(
+            worker_id="worker-gone", root_key="corr-t"
+        )
+        credit = make_credit(id=1, conv_id="s", turn=0, corr_id="corr-t", num_turns=3)
+
+        router._release_sticky_for_early_end(credit)
+
+        assert "corr-t" not in router._sticky_sessions

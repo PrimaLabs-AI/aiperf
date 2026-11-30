@@ -12,15 +12,12 @@ import zmq
 import zmq.asyncio
 
 from aiperf.common.enums import (
-    CommandResponseStatus,
-    CommandType,
     LifecycleState,
     MessageType,
 )
 from aiperf.common.exceptions import CommunicationError
 from aiperf.common.messages import (
-    CommandMessage,
-    CommandResponse,
+    ConnectionProbeMessage,
     HeartbeatMessage,
     Message,
 )
@@ -31,6 +28,7 @@ from aiperf.zmq.zmq_defaults import (
     TOPIC_END_ENCODED,
     WILDCARD_TOPIC,
 )
+from tests.harness.utils import EVENT_WAIT_HANG_GUARD_S
 
 
 class TestZMQSubClientInitialization:
@@ -187,7 +185,7 @@ class TestZMQSubClientMessageHandling:
         message_bytes = sample_message.model_dump_json().encode()
 
         await client._handle_message(topic_bytes, message_bytes)
-        await asyncio.wait_for(event.wait(), timeout=1.0)
+        await asyncio.wait_for(event.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
 
         assert len(received_messages) == 1
         assert received_messages[0].message_type == sample_message.message_type
@@ -203,19 +201,19 @@ class TestZMQSubClientMessageHandling:
             callback_called.set()
 
         # Register callback for the FULL targeted topic (not just base message type)
-        targeted_topic = f"{MessageType.COMMAND}{TOPIC_DELIMITER}service-123"
+        targeted_topic = f"{MessageType.CONNECTION_PROBE}{TOPIC_DELIMITER}service-123"
         client._subscribers[targeted_topic] = [callback]
 
         # Message with targeted topic
-        message = CommandMessage(
+        message = ConnectionProbeMessage(
             service_id="test-service",
-            command=CommandType.SHUTDOWN,
+            target_service_id="service-123",
         )
         topic_bytes = f"{targeted_topic}{TOPIC_END}".encode()
         message_bytes = message.model_dump_json().encode()
 
         await client._handle_message(topic_bytes, message_bytes)
-        await asyncio.wait_for(callback_called.wait(), timeout=1.0)
+        await asyncio.wait_for(callback_called.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
 
     @pytest.mark.asyncio
     async def test_handle_message_calls_all_callbacks(
@@ -239,56 +237,29 @@ class TestZMQSubClientMessageHandling:
 
         await client._handle_message(topic_bytes, message_bytes)
 
-        await asyncio.wait_for(event1.wait(), timeout=1.0)
-        await asyncio.wait_for(event2.wait(), timeout=1.0)
+        await asyncio.wait_for(event1.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
+        await asyncio.wait_for(event2.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
 
         assert len(msgs1) == 1 and len(msgs2) == 1
 
     @pytest.mark.asyncio
-    async def test_handle_message_deserializes_command_message(
+    async def test_handle_message_deserializes_targeted_message(
         self, mock_zmq_context, create_callback_tracker
     ):
-        """Test that COMMAND messages are deserialized as CommandMessage."""
+        """Test that a targeted message routes to its concrete class."""
         client = ZMQSubClient(address="tcp://127.0.0.1:5555", bind=False)
 
         callback, event, received_messages = create_callback_tracker()
-        client._subscribers[MessageType.COMMAND] = [callback]
+        client._subscribers[MessageType.CONNECTION_PROBE] = [callback]
 
-        message = CommandMessage(
-            service_id="test-service",
-            command=CommandType.SHUTDOWN,
-        )
-        topic_bytes = f"{MessageType.COMMAND}{TOPIC_END}".encode()
+        message = ConnectionProbeMessage(service_id="test-service")
+        topic_bytes = f"{MessageType.CONNECTION_PROBE}{TOPIC_END}".encode()
         message_bytes = message.model_dump_json().encode()
 
         await client._handle_message(topic_bytes, message_bytes)
         await event.wait()
 
-        assert isinstance(received_messages[0], CommandMessage)
-
-    @pytest.mark.asyncio
-    async def test_handle_message_deserializes_command_response(
-        self, mock_zmq_context, create_callback_tracker
-    ):
-        """Test that COMMAND_RESPONSE messages are deserialized as CommandResponse."""
-        client = ZMQSubClient(address="tcp://127.0.0.1:5555", bind=False)
-
-        callback, event, received_messages = create_callback_tracker()
-        client._subscribers[MessageType.COMMAND_RESPONSE] = [callback]
-
-        message = CommandResponse(
-            service_id="test-service",
-            command=CommandType.SHUTDOWN,
-            command_id="cmd-123",
-            status=CommandResponseStatus.SUCCESS,
-        )
-        topic_bytes = f"{MessageType.COMMAND_RESPONSE}{TOPIC_END}".encode()
-        message_bytes = message.model_dump_json().encode()
-
-        await client._handle_message(topic_bytes, message_bytes)
-        await event.wait()
-
-        assert isinstance(received_messages[0], CommandResponse)
+        assert isinstance(received_messages[0], ConnectionProbeMessage)
 
 
 class TestZMQSubClientWildcardSubscription:
@@ -350,7 +321,7 @@ class TestZMQSubClientWildcardSubscription:
         message_bytes = message.model_dump_json().encode()
 
         await client._handle_message(topic_bytes, message_bytes)
-        await asyncio.wait_for(event.wait(), timeout=1.0)
+        await asyncio.wait_for(event.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
 
         assert len(received_messages) == 1
         assert received_messages[0].message_type == MessageType.HEARTBEAT
@@ -378,8 +349,8 @@ class TestZMQSubClientWildcardSubscription:
 
         await client._handle_message(topic_bytes, message_bytes)
 
-        await asyncio.wait_for(wild_event.wait(), timeout=1.0)
-        await asyncio.wait_for(topic_event.wait(), timeout=1.0)
+        await asyncio.wait_for(wild_event.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
+        await asyncio.wait_for(topic_event.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
 
         assert len(wild_msgs) == 1
         assert len(topic_msgs) == 1
@@ -481,7 +452,7 @@ class TestZMQSubClientBackgroundTask:
         await client.start()
 
         # Wait for callback to be called
-        await asyncio.wait_for(callback_called.wait(), timeout=1.0)
+        await asyncio.wait_for(callback_called.wait(), timeout=EVENT_WAIT_HANG_GUARD_S)
 
         await client.stop()
 

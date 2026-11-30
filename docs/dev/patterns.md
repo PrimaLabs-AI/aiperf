@@ -7,6 +7,38 @@ sidebar-title: Code Patterns
 
 Code examples for common development tasks. Referenced from CLAUDE.md.
 
+## Scenario Defaults
+
+Registered `ScenarioSpec` instances can declare optional `cli_defaults` and
+`environment_defaults` dictionaries. Both are empty by default, preserving
+existing scenarios.
+
+```python
+cli_defaults = {"stats_interval": 10, "use_server_token_count": True}
+environment_defaults = {"HTTP": {"TCP_USER_TIMEOUT": 60000}}
+```
+
+For flag-based `aiperf profile` commands, the converter fills omitted CLI fields
+before building the benchmark config. Explicit flags win, including `False` and
+zero. Preset keys must name declared CLI fields, and their values use normal CLI
+type parsing. Presets also use the existing duration and trajectory default fields.
+Explicit GPU telemetry and server-metrics enable/disable flags, and explicit
+`--request-rate`/`--request-rate-series`, suppress the opposite preset default. Scenario invariants still apply.
+The CLI preset does not supply benchmark values for `--config`; YAML continues
+to own those values.
+
+`aiperf profile` applies runtime defaults with
+`Environment.defaults(spec.environment_defaults)`. Keys refer to existing
+settings subsystems and scalar fields, using their exact declared names (for
+example, `HTTP.TCP_KEEPIDLE`). Unknown or incorrectly cased field names are rejected.
+The context uses each subsystem's
+environment prefix and Pydantic validation, preserves explicitly configured
+values, and sets missing environment variables for newly spawned children.
+Previous parent settings and inserted variables are restored on exit, including
+exceptions. This process-wide context is intended for sequential local profiling;
+it does not configure independently launched services or Kubernetes pods.
+Settings already captured during imports or plan construction are unaffected.
+
 ## CLI Command Pattern
 
 Commands live in `src/aiperf/cli_commands/`, one file per command. They are
@@ -99,12 +131,16 @@ Then:
 2. If the flag maps to an existing `AIPerfConfig` key, add an entry to that section's
    field map (e.g. `_ENDPOINT_FIELD_MAP` in `_converter_endpoint.py`).
    Otherwise, read it directly in the relevant `_converter_*.py` builder.
-3. Run `make generate-cli-docs` to regen `docs/cli-options.md`. Run
+3. Add the same explicit-field route to
+   `config.flags.resolver.build_cli_overrides` when the flag is valid with
+   `--config`. Test CLI-only and YAML-plus-CLI resolution against the same
+   affected `AIPerfConfig` subtree; unrelated YAML must remain intact.
+4. Run `make generate-cli-docs` to regen `docs/cli-options.md`. Run
    `make generate-env-vars-docs` if you also added a corresponding env var.
-4. Add a unit test under `tests/unit/config/` constructing
+5. Add a unit test under `tests/unit/config/` constructing
    `CLIConfig(my_new_flag=...)` and asserting the converter emits the
    right `AIPerfConfig` shape.
-5. The disjointedness invariant in
+6. The disjointedness invariant in
    `tests/unit/config/v1/test_section_fields.py` will catch any
    cross-section name collision automatically.
 
@@ -112,8 +148,26 @@ Then:
 - No validators on CLIConfig fields. `BeforeValidator(parse_str_or_list)` for
   CLI input coercion is fine; domain validation (range checks across fields,
   cross-field constraints) lives on `AIPerfConfig`, not CLIConfig.
-- The CLI-to-envelope converter is the only module outside `cli_commands/` that may
-  read `CLIConfig` attributes.
+- The CLI-to-envelope converter and config-file resolver are the only modules
+  outside `cli_commands/` that may read `CLIConfig` attributes.
+
+### Config-file override envelope invariant
+
+`resolve_config` keeps two Config-v2 dictionaries aligned when combining
+`--config` with explicit CLI flags:
+
+- The rendered dictionary is post-environment and post-Jinja; it feeds
+  `AIPerfConfig.model_validate`.
+- The raw envelope is post-environment but pre-Jinja; it is retained on
+  `AIPerfConfig._raw_envelope` so `build_benchmark_plan` can render each
+  `sweep.parameters` variation independently.
+
+Every config-file override transformation must run through
+`_merge_overrides_into_envelope`, which applies the same deep merge, dataset
+filtering, phase targeting, and magic-list promotion to both dictionaries. Do
+not mutate only the rendered dictionary: a CLI override of a templated field
+would appear correct on the base config and then be replaced by the old Jinja
+template during sweep expansion.
 
 ### Bool|object nested endpoint fields + flat CLI lowering
 
@@ -214,6 +268,98 @@ async def _handle(self, msg: MyMsg) -> None:
 
 Auto-subscription happens during `@on_init` phase.
 
+## Control Channel Command Pattern
+
+Commands do **not** ride the pub/sub event bus. They ride a dedicated
+DEALER/ROUTER control channel at `CommAddress.CONTROL`: every component service
+opens a DEALER (identity = its service ID), and `SystemController` binds the
+single ROUTER. The wire format is the `msgspec` tagged-union structs in
+`aiperf.common.control_structs`, not Pydantic `Message` subclasses. The same
+channel also carries registration (`Registration` / `RegistrationAck`),
+`Heartbeat`, and `StatusUpdate`.
+
+`Registration.instance_id` identifies the process, independently of the service
+ID and per-request correlation ID. Generate it once at service construction and
+reuse it on reconnects. A different instance ID lets the controller retire an
+optional server-metrics producer that lost its history during a container
+restart, even when its heartbeat has not expired yet.
+
+Server-metrics mapped-array operations run through
+`aiperf.server_metrics.array_store.run_history_io` while holding the owning
+history lock. Unlike an unshielded `asyncio.to_thread` await, this helper waits
+for an in-flight write to finish even if cancellation repeats, so another
+reader, writer, or close cannot race the worker thread.
+
+Every other message type still goes over the event bus with `publish()` /
+`@on_message`.
+
+### Request/response structs
+
+| Struct | Meaning |
+|---|---|
+| `Command{cid, cmd, payload}` | The request. `cid` correlates the response; `payload` is `orjson`-encoded bytes (`b""` when the command carries no data). |
+| `CommandAck{cid, cmd, sid}` | Handler ran and returned `None`. |
+| `CommandOk{cid, cmd, sid, payload}` | Handler returned a value, serialized into `payload`. |
+| `CommandErr{cid, cmd, sid, error, traceback}` | Handler raised. |
+| `CommandUnhandled{cid, cmd, sid}` | No `@on_command` hook matched. |
+
+`CommandUnhandled` is deliberately not an ack: "no handler" is a *failure* to
+callers that need the work done. `SystemController._finalize_artifact_response_error`
+treats it as one. Do not assume an unhandled command is harmless.
+
+### Adding a new command
+
+1. Add the value to `CommandType` in `common/enums/enums.py`.
+2. Add a handler on the receiving service. It takes a single `Command`:
+
+```python
+from aiperf.common.control_structs import Command
+from aiperf.common.hooks import on_command
+
+@on_command(CommandType.MY_COMMAND)
+async def _on_my_command(self, message: Command) -> None:
+    # Decode the payload only if the command carries data.
+    opts = orjson.loads(message.payload) if message.payload else {}
+    await self._do_the_thing(opts.get("mode"))
+```
+
+Returning `None` makes the dispatcher send `CommandAck`. Returning a value makes
+it send `CommandOk` with the value serialized into `payload` (`bytes` pass
+through, Pydantic models use `model_dump_json()`, everything else goes through
+`orjson.dumps`).
+
+Exactly **one** hook may claim a given `CommandType` per service — the dispatcher
+stops at the first match, because the response it sends back is that hook's
+result and a second hook would have no way to answer.
+
+### Sending a command
+
+From a service to the controller:
+
+```python
+response = await self.send_command_to_controller(
+    CommandType.MY_COMMAND, payload=orjson.dumps({"mode": "fast"})
+)
+```
+
+From the controller to services:
+
+| Method | Behavior |
+|---|---|
+| `_send_control_command(identity, cmd, ...)` | One service, awaits its response. |
+| `_send_control_command_to_all(cmd, service_ids, ...)` | Fan-out, returns responses in **input order** so callers can `zip(service_ids, responses, strict=True)`. Failures become `ErrorDetails` entries rather than raising. |
+| `_send_control_command_to_all_fail_fast(cmd, service_ids, ...)` | Completion-ordered fan-out that stops waiting on the first `CommandErr` or timeout. `CommandUnhandled` is **not** an abort condition here — the two callers fan `PROFILE_CONFIGURE` / `PROFILE_START` at every registered service and several legitimately implement neither. |
+| `_broadcast_control_command(cmd, service_ids, ...)` | Fire-and-forget; per-peer send errors are swallowed so one dead service cannot block the rest. |
+
+### Peer-to-peer commands must be relayed
+
+The ROUTER is the only path between two non-controller services — services have
+no socket to each other. A command aimed at a *peer* therefore needs a
+controller-side handler that re-fans it out. `PROFILE_COMPLETE` and
+`PROFILE_CANCEL` both work this way: the originating service sends to the
+controller, and the controller's handler broadcasts to the other services,
+excluding the originator.
+
 ## Plugin System Pattern
 
 YAML-based registry with lazy-loading:
@@ -253,6 +399,43 @@ from aiperf.plugin.enums import PluginType
 
 EndpointClass = plugins.get_class(PluginType.ENDPOINT, 'chat')
 ```
+
+## Remote Dataset Sources Pattern
+
+A remote `--input-file` scheme (`hf://`, `s3://`, `https://`) is handled by a `dataset_source_resolver` plugin, one per URI scheme. The preflight in `src/aiperf/dataset/remote/preflight.py` drives it through the scheme-agnostic `dataset/remote/service.py` (retries, offline mode, caching), so consumers only read a cached local path.
+
+Adding a scheme needs two things:
+
+1. A parser branch in `parse_remote_ref` (`src/aiperf/config/dataset/remote_ref.py`), including the scheme in `SUPPORTED_SCHEMES`. Unknown schemes fail at parse time with the list of supported ones.
+2. A `SourceResolverProtocol` implementation registered under `dataset_source_resolver` in `plugins.yaml`, with the scheme as the plugin name.
+
+```python
+class SourceResolverProtocol(Protocol):
+    async def probe(self, ref: RemoteRef) -> ProbeResult:
+        """Check existence and access, pin the version, and read any manifest."""
+
+    async def read_prefix(self, probe: ProbeResult, nbytes: int) -> tuple[bytes, bool]:
+        """Return up to ``nbytes`` leading bytes and whether they are the whole file."""
+
+    async def materialize(self, probe: ProbeResult) -> ResolvedSource:
+        """Download the probed version into the cache."""
+```
+
+```yaml
+# plugins.yaml
+dataset_source_resolver:
+  myscheme:
+    class: my_package.resolver:MySchemeResolver
+    description: Resolves myscheme://... references.
+```
+
+Rules a resolver must follow:
+
+- Raise `RemoteSourceError` with a `RemoteErrorKind` and a hint that names the fix; `TRANSIENT` errors are retried by the service.
+- Never put a presigned query value or token in an error, log, or result: use `RemoteRef.display` and `redact_url`.
+- Write downloads with `stream_to_file` / `write_atomically` from `dataset/remote/cache.py` so an interrupted download leaves no partial file, and place them under `entry_dir(ref)`.
+- Raise `changed_after_pin` when the remote no longer matches the pinned version.
+- Block only in worker threads (`asyncio.to_thread`); the preflight entry points are sync and call `asyncio.run`.
 
 ## Error Handling Pattern
 
@@ -295,6 +478,17 @@ Canonical examples:
 
 For tests that exercise both branches from non-target hosts, patch the constant at its consumer site (not at the source) — see `tests/unit/common/test_bootstrap_windows.py` for the pattern.
 
+### Windows Event Loop
+
+Every process entrypoint calls `configure_event_loop_policy_for_platform()` (`src/aiperf/common/event_loop.py`) before its first loop exists. On Windows it selects a `SelectorEventLoop`, since pyzmq needs `add_reader()`, which `ProactorEventLoop` lacks. Windows timer precision has two halves, and aiperf fixes both:
+
+| Half | Problem on Windows | Fix |
+|---|---|---|
+| Waking up | Waits round to the 15.625 ms system timer interrupt | `timeBeginPeriod(1)` in `bootstrap.py` (services) |
+| Reading the clock | Before Python 3.13, `time.monotonic()` (the stock loop's clock) is `GetTickCount64()`, 15.625 ms ticks that `timeBeginPeriod` does not refine; asyncio fires timers due within one tick early | `PerfCounterSelectorEventLoop`: `loop.time()` reads `perf_counter()` (1 us), selected only on Python < 3.13 |
+
+Tests never go through an entrypoint, so `tests/conftest.py` implements pytest-asyncio's `pytest_asyncio_loop_factories` hook on Windows to run async tests on the same loop. Use that hook rather than overriding the `event_loop_policy` fixture, which pytest-asyncio deprecates.
+
 ## Logging Pattern
 
 Use lambda for expensive log messages:
@@ -306,6 +500,40 @@ self.debug(lambda: f"Processing {len(self._items())} items")
 # Cheap - direct string is fine
 self.info("Starting service")
 ```
+
+## Machine-Readable Kube CLI Output Pattern
+
+Any `aiperf kube` command with a JSON or YAML output mode writes the payload
+through `kube_console.emit_raw`, never `kube_console.console.print`. Rich
+hard-wraps lines wider than the resolved console width — 80 whenever stdout is
+not a tty — and the wrap lands inside the token, so a long image reference or
+endpoint URL turns a valid document into an unparseable one under redirection
+or in CI. `soft_wrap=True` also avoids the wrap, but it is per-call discipline
+that is easy to forget; `emit_raw` makes the correct path the only path.
+
+```python
+from aiperf.kubernetes import console as kube_console
+
+kube_console.emit_raw(orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode())
+kube_console.emit_raw(yaml.safe_dump(doc, width=float("inf")), end="")  # already \n-terminated
+```
+
+Wrap the work that produces the payload in `machine_readable_stdout()` when it
+can log. The context manager retargets the `aiperf.kube` handlers to stderr for
+the duration instead of filtering by level, so a record emitted at *any* level
+— including one added by a later change — cannot prepend text to the document
+on stdout. Diagnostics stay visible, just on the other stream.
+
+```python
+with kube_console.machine_readable_stdout():
+    results = await checker.run_all_checks()
+kube_console.emit_raw(orjson.dumps(results.to_dict()).decode())
+```
+
+Human-facing log text (`aiperf kube logs`, controller log streaming) keeps
+going through `console.print`, but with `soft_wrap=True`: those lines may want
+styling later, and letting the terminal fold a long URL beats breaking it
+mid-token.
 
 ## NaN/Inf Discipline Pattern
 
@@ -357,8 +585,22 @@ def export_records_json(records: list[Record], out_path: Path) -> None:
 
 `scrub_non_finite` recursively walks `dict`/`list`/`tuple` containers and
 rewrites non-finite numeric values to `None`. It leaves `str`/`bytes`/`bool`
-alone and handles numpy scalar types correctly (`numpy.float32`,
-`numpy.float64`).
+alone and normalizes numpy scalars to the native Python type they actually
+mean — `numpy.int64(7)` becomes `7`, not `7.0`, and `numpy.bool_(True)`
+becomes `True`, not `1.0`.
+
+That normalization is load-bearing, not incidental: `orjson.dumps` **raises**
+`TypeError: Type is not JSON serializable: numpy.float64` rather than
+degrading, so a numpy scalar anywhere in a payload aborts the export and
+takes the run down with it. Any code that hands values to an exporter
+(planners, scorers, analysis helpers) should still return native floats —
+`scrub_non_finite` is the backstop, not the excuse.
+
+Most exporters are shielded by accident: they call
+`scrub_non_finite(model.model_dump(mode="json"))`, and Pydantic's JSON-mode
+dump already coerces numpy. Payloads assembled as plain dicts from
+dataclasses (`search_history.json` is the live example) have no such step,
+so `scrub_non_finite` is their only guard.
 
 ### `is_finite_value` for the canonical finiteness check
 
@@ -375,6 +617,11 @@ def maybe_record_throughput(value: float) -> None:
 Use `is_finite_value` instead of `math.isfinite` or `not math.isnan`:
 `isinstance(x, float)` misses numpy scalar types on some numpy versions,
 and `math.isfinite` raises on non-numeric inputs.
+
+It rejects booleans — Python's and numpy's — because a bool is not a metric
+value. That matters for `nan_safe_mean`/`nan_safe_std`, which filter through
+it: admitting `numpy.bool_(True)` as `1.0` would make the same data average
+differently depending only on which bool type produced it.
 
 ### `nan_safe_mean` / `nan_safe_std` for aggregation
 
